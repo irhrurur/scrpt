@@ -148,6 +148,7 @@ pcall(function()
     gui.ResetOnSpawn = false
     gui.IgnoreGuiInset = true
     gui.DisplayOrder = 999
+    gui.Enabled = true
     gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
 
     local parent = guiParent()
@@ -161,6 +162,8 @@ pcall(function()
 
     local b = Instance.new("TextButton")
     b.Name = "Speed"
+    b.Active = true
+    b.Selectable = false
     b.AnchorPoint = Vector2.new(0, 0.5)
     b.Position = UDim2.new(0, 14, 0.5, 0)
     b.Size = UDim2.fromOffset(118, 46)
