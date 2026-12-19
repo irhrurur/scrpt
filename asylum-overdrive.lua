@@ -1,5 +1,5 @@
 --[[
-    ASYLUM // OVERDRIVE  v2.1.0
+    ASYLUM // OVERDRIVE  v2.2.0
     game : Asylum Life (place 132352755769957)
     exec : Madium PC / Delta mobile — touch UI, single file, loadstring-ready
     parts: 1 (this) state+UI  2 ESP+combat  3 movement+auto+boot
@@ -17,7 +17,7 @@ local HttpService      = game:GetService("HttpService")
 
 local LocalPlayer = Players.LocalPlayer
 local Camera      = workspace.CurrentCamera
-local VERSION     = "2.1.0"
+local VERSION     = "2.2.0"
 local PLACE_ID    = 132352755769957
 
 local function getGuiParent()
@@ -51,9 +51,15 @@ local SAVE_FILE = "asylum_overdrive_v3.json"
 local State = {}
 for k, v in pairs(DEFAULTS) do State[k] = v end
 
+local saveQueued = false
 local function saveConfig()
     if type(writefile) ~= "function" then return end
-    pcall(function() writefile(SAVE_FILE, HttpService:JSONEncode(State)) end)
+    if saveQueued then return end
+    saveQueued = true
+    task.delay(0.6, function()
+        saveQueued = false
+        pcall(function() writefile(SAVE_FILE, HttpService:JSONEncode(State)) end)
+    end)
 end
 
 if type(isfile) == "function" and type(readfile) == "function" then
@@ -503,25 +509,16 @@ local espGui = mk("ScreenGui", {
 }, GuiParent)
 
 -- ── esp primitives ──────────────────────────────────────────────────
-local function mkLine(parent, color, thickness)
-    return mk("Frame", {
-        AnchorPoint = Vector2.new(0.5, 0.5), BackgroundColor3 = color or Theme.accent,
-        BorderSizePixel = 0, Visible = false, ZIndex = 1,
-        Size = UDim2.fromOffset(1, thickness or 1.5),
-    }, parent)
-end
-
-local function setLine(line, a, b, color)
-    if not a or not b then line.Visible = false; return end
-    local dx, dy = b.X - a.X, b.Y - a.Y
-    local len = math.sqrt(dx * dx + dy * dy)
-    if len < 1 then line.Visible = false; return end
-    line.Position = UDim2.fromOffset((a.X + b.X) * 0.5, (a.Y + b.Y) * 0.5)
-    line.Size = UDim2.fromOffset(len, line.Size.Y.Offset)
-    line.Rotation = math.deg(math.atan2(dy, dx))
-    line.BackgroundColor3 = color
-    line.Visible = true
-end
+local DRAW = false
+pcall(function()
+    if type(Drawing) == "table" and type(Drawing.new) == "function" then
+        local probe = Drawing.new("Square")
+        if probe then
+            pcall(function() probe:Remove() end)
+            DRAW = true
+        end
+    end
+end)
 
 local function project(v)
     local p = Camera:WorldToViewportPoint(v)
@@ -563,7 +560,7 @@ local function boundsOf(inst)
 end
 
 -- ── roster + rows ───────────────────────────────────────────────────
-local ESP = { rows = {}, npcs = {} }
+local ESP = { rows = {}, npcs = {}, byModel = {} }
 local humans, items = {}, {}
 local lastScan = 0
 
@@ -586,34 +583,73 @@ local function colorFor(kind, plr)
     return Color3.fromRGB(255, 214, 102)
 end
 
-function ESP.newRow()
+local function newRow()
     local r = {}
-    r.box = mk("Frame", { BackgroundTransparency = 1, BorderSizePixel = 0, Visible = false }, espGui)
-    r.stroke = stroke(r.box, Theme.accent, 1.5)
-    r.hpBg = mk("Frame", { BackgroundColor3 = Color3.fromRGB(10, 11, 15), BorderSizePixel = 0, Visible = false }, espGui)
-    r.hp = mk("Frame", {
-        BackgroundColor3 = Theme.good, BorderSizePixel = 0, Visible = false,
-        AnchorPoint = Vector2.new(0, 1), Position = UDim2.new(0, 0, 1, 0),
-    }, espGui)
-    r.name = mk("TextLabel", {
-        BackgroundTransparency = 1, Font = Theme.fontB, TextSize = 11, TextColor3 = Theme.text,
-        TextStrokeTransparency = 0.15, TextStrokeColor3 = Color3.new(0, 0, 0),
-        TextXAlignment = Enum.TextXAlignment.Center, Visible = false, ZIndex = 2,
-    }, espGui)
-    r.dist = mk("TextLabel", {
-        BackgroundTransparency = 1, Font = Theme.font, TextSize = 10, TextColor3 = Theme.dim,
-        TextStrokeTransparency = 0.25, TextStrokeColor3 = Color3.new(0, 0, 0),
-        TextXAlignment = Enum.TextXAlignment.Center, Visible = false, ZIndex = 2,
-    }, espGui)
-    r.tracer = mkLine(espGui, Theme.accent, 1)
+
+    r.box = Drawing.new("Square")
+    r.box.Thickness = 1.5
+    r.box.Filled = false
+    r.box.Color = Theme.accent
+    r.box.ZIndex = 2
+    r.box.Visible = false
+
+    r.hpBg = Drawing.new("Square")
+    r.hpBg.Filled = true
+    r.hpBg.Color = Color3.fromRGB(8, 9, 12)
+    r.hpBg.ZIndex = 2
+    r.hpBg.Visible = false
+
+    r.hp = Drawing.new("Square")
+    r.hp.Filled = true
+    r.hp.Color = Theme.good
+    r.hp.ZIndex = 3
+    r.hp.Visible = false
+
+    r.name = Drawing.new("Text")
+    r.name.Size = 13
+    r.name.Center = true
+    r.name.Outline = true
+    r.name.OutlineColor = Color3.new(0, 0, 0)
+    r.name.Color = Theme.text
+    r.name.ZIndex = 4
+    r.name.Visible = false
+
+    r.dist = Drawing.new("Text")
+    r.dist.Size = 12
+    r.dist.Center = true
+    r.dist.Outline = true
+    r.dist.OutlineColor = Color3.new(0, 0, 0)
+    r.dist.Color = Theme.dim
+    r.dist.ZIndex = 4
+    r.dist.Visible = false
+
+    r.tracer = Drawing.new("Line")
+    r.tracer.Thickness = 1
+    r.tracer.ZIndex = 1
+    r.tracer.Visible = false
+
     r.lines = {}
-    for i = 1, 16 do r.lines[i] = mkLine(espGui, Theme.text, 1.5) end
+    for i = 1, 16 do
+        local l = Drawing.new("Line")
+        l.Thickness = 1.5
+        l.ZIndex = 2
+        l.Visible = false
+        r.lines[i] = l
+    end
+
     return r
 end
 
-function ESP.destroyRow(r)
-    for _, f in ipairs({ r.box, r.hpBg, r.hp, r.name, r.dist, r.tracer }) do f:Destroy() end
-    for _, l in ipairs(r.lines) do l:Destroy() end
+local function destroyRow(r)
+    local objs = { r.box, r.hpBg, r.hp, r.name, r.dist, r.tracer }
+    for i = 1, #objs do
+        local o = objs[i]
+        if o then pcall(function() o:Remove() end) end
+    end
+    for i = 1, #r.lines do
+        local l = r.lines[i]
+        if l then pcall(function() l:Remove() end) end
+    end
 end
 
 local function hideRow(r)
@@ -623,7 +659,7 @@ local function hideRow(r)
     r.name.Visible = false
     r.dist.Visible = false
     r.tracer.Visible = false
-    for _, l in ipairs(r.lines) do l.Visible = false end
+    for i = 1, #r.lines do r.lines[i].Visible = false end
 end
 
 local function considerHumanoid(h)
@@ -649,6 +685,7 @@ local function refreshRoster(now, force)
     if not force and now - lastScan < 0.2 then return end
     lastScan = now
     local newHumans, newItems = {}, {}
+    local byModel = {}
     local seen = {}
     local function addHuman(model, kind, plr)
         if not model or seen[model] or model == LocalPlayer.Character then return end
@@ -656,7 +693,9 @@ local function refreshRoster(now, force)
         if not hum or hum.Health <= 0 then return end
         if not (model:FindFirstChild("HumanoidRootPart") or model:FindFirstChild("Head")) then return end
         seen[model] = true
-        newHumans[#newHumans + 1] = { inst = model, kind = kind, player = plr, hum = hum }
+        local entry = { inst = model, kind = kind, player = plr, hum = hum }
+        newHumans[#newHumans + 1] = entry
+        byModel[model] = entry
     end
     for _, plr in ipairs(Players:GetPlayers()) do
         if plr ~= LocalPlayer then addHuman(plr.Character, "player", plr) end
@@ -675,6 +714,7 @@ local function refreshRoster(now, force)
         end
     end
     humans, items = newHumans, newItems
+    ESP.byModel = byModel
 end
 
 -- ── skeleton ────────────────────────────────────────────────────────
@@ -703,7 +743,13 @@ local function drawSkeleton(r, char, col)
         local pb = (b and b:IsA("BasePart")) and project(b.Position) or nil
         if pa and pb then
             idx += 1
-            if r.lines[idx] then setLine(r.lines[idx], pa, pb, col) end
+            local l = r.lines[idx]
+            if l then
+                l.From = pa
+                l.To = pb
+                l.Color = col
+                l.Visible = true
+            end
         end
     end
     for i = idx + 1, #r.lines do r.lines[i].Visible = false end
@@ -713,50 +759,54 @@ end
 function ESP.Update(now)
     Camera = workspace.CurrentCamera
     refreshRoster(now)
-    if not State.esp then
+
+    if not State.esp or not DRAW then
         if next(ESP.rows) then
-            for k, r in pairs(ESP.rows) do ESP.destroyRow(r); ESP.rows[k] = nil end
+            for k, r in pairs(ESP.rows) do destroyRow(r); ESP.rows[k] = nil end
         end
         return
     end
+
     local active = {}
     local vp = Camera.ViewportSize
-    local screenBottom = Vector2.new(vp.X * 0.5, vp.Y)
+    local bottom = Vector2.new(vp.X * 0.5, vp.Y)
 
     local function renderEntry(entry)
         local inst, kind, plr = entry.inst, entry.kind, entry.player
         if not inst.Parent then return end
         active[inst] = true
         local row = ESP.rows[inst]
-        if not row then row = ESP.newRow(); ESP.rows[inst] = row end
+        if not row then row = newRow(); ESP.rows[inst] = row end
         if kind == "npc" and not State.espNPC then hideRow(row); return end
         if kind == "player" and not State.espTeam and sameTeam(plr) then hideRow(row); return end
+
         local minX, minY, maxX, maxY = boundsOf(inst)
         if not minX then hideRow(row); return end
+
         local col = colorFor(kind, plr)
-        local bw, bh = math.max(maxX - minX, 1), math.max(maxY - minY, 1)
+        local bw = math.max(maxX - minX, 1)
+        local bh = math.max(maxY - minY, 1)
         local cx = (minX + maxX) * 0.5
 
-        row.box.Position = UDim2.fromOffset(minX, minY)
-        row.box.Size = UDim2.fromOffset(bw, bh)
-        row.stroke.Color = col
+        row.box.Position = Vector2.new(minX, minY)
+        row.box.Size = Vector2.new(bw, bh)
+        row.box.Color = col
         row.box.Visible = State.espBox
 
         local hum = entry.hum
-        if hum and hum.Parent then
-            if State.espHealth then
-                local frac = math.clamp(hum.Health / math.max(hum.MaxHealth, 1), 0, 1)
-                row.hpBg.Position = UDim2.fromOffset(minX - 7, minY)
-                row.hpBg.Size = UDim2.fromOffset(3, bh)
-                row.hpBg.Visible = true
-                row.hp.Size = UDim2.new(1, 0, frac, 0)
-                row.hp.BackgroundColor3 = Theme.accent2:Lerp(Theme.good, frac)
-                row.hp.Visible = true
-            else
-                row.hpBg.Visible = false; row.hp.Visible = false
-            end
+        if State.espHealth and hum and hum.Parent then
+            local frac = math.clamp(hum.Health / math.max(hum.MaxHealth, 1), 0, 1)
+            row.hpBg.Position = Vector2.new(minX - 6, minY)
+            row.hpBg.Size = Vector2.new(3, bh)
+            row.hpBg.Visible = true
+            local fh = math.max(bh * frac, 1)
+            row.hp.Position = Vector2.new(minX - 6, minY + bh - fh)
+            row.hp.Size = Vector2.new(3, fh)
+            row.hp.Color = Theme.accent2:Lerp(Theme.good, frac)
+            row.hp.Visible = true
         else
-            row.hpBg.Visible = false; row.hp.Visible = false
+            row.hpBg.Visible = false
+            row.hp.Visible = false
         end
 
         if State.espName then
@@ -765,10 +815,8 @@ function ESP.Update(now)
                 label = (plr.DisplayName ~= "" and plr.DisplayName) or plr.Name
             end
             row.name.Text = label
-            row.name.TextColor3 = col
-            row.name.AnchorPoint = Vector2.new(0.5, 1)
-            row.name.Position = UDim2.fromOffset(cx, minY - 2)
-            row.name.Size = UDim2.fromOffset(math.max(bw + 70, 130), 14)
+            row.name.Color = col
+            row.name.Position = Vector2.new(cx, minY - 16)
             row.name.Visible = true
         else
             row.name.Visible = false
@@ -779,16 +827,17 @@ function ESP.Update(now)
             local pos = root and root.Position or inst:GetPivot().Position
             local dist = (Camera.CFrame.Position - pos).Magnitude
             row.dist.Text = string.format("%d studs", math.floor(dist + 0.5))
-            row.dist.AnchorPoint = Vector2.new(0.5, 0)
-            row.dist.Position = UDim2.fromOffset(cx, maxY + 2)
-            row.dist.Size = UDim2.fromOffset(math.max(bw + 70, 130), 13)
+            row.dist.Position = Vector2.new(cx, maxY + 2)
             row.dist.Visible = true
         else
             row.dist.Visible = false
         end
 
         if State.espTracer then
-            setLine(row.tracer, screenBottom, Vector2.new(cx, maxY), col)
+            row.tracer.From = bottom
+            row.tracer.To = Vector2.new(cx, maxY)
+            row.tracer.Color = col
+            row.tracer.Visible = true
         else
             row.tracer.Visible = false
         end
@@ -796,7 +845,7 @@ function ESP.Update(now)
         if State.espSkeleton and kind ~= "item" then
             drawSkeleton(row, inst, col)
         else
-            for _, l in ipairs(row.lines) do l.Visible = false end
+            for i = 1, #row.lines do row.lines[i].Visible = false end
         end
     end
 
@@ -804,7 +853,7 @@ function ESP.Update(now)
     for _, entry in ipairs(items) do renderEntry(entry) end
 
     for key, row in pairs(ESP.rows) do
-        if not active[key] then ESP.destroyRow(row); ESP.rows[key] = nil end
+        if not active[key] then destroyRow(row); ESP.rows[key] = nil end
     end
 end
 
@@ -854,8 +903,8 @@ local fovRing = mk("Frame", {
 mk("UICorner", { CornerRadius = UDim.new(1, 0) }, fovRing)
 stroke(fovRing, Theme.accent, 1, 0.55)
 
-local Combat = { target = nil, lastSwing = 0 }
-local hooksInstalled, installHooks = false, nil
+local Combat = { target = nil, lastSwing = 0, lastTame = 0 }
+local indexInstalled, namecallInstalled, installHooks = false, false, nil
 
 local function partFor(char, partName)
     if partName == "Head" then
@@ -952,7 +1001,7 @@ function Combat.Update(dt, now)
     end
     Combat.target = target
 
-    if (State.aim or State.aura or State.hitbox) and not hooksInstalled and installHooks then
+    if (State.aim or State.hitbox) and installHooks then
         pcall(installHooks)
     end
 
@@ -963,7 +1012,10 @@ function Combat.Update(dt, now)
             local interval = State.instantSwing and 0.055 or 0.22
             if now - Combat.lastSwing >= interval then
                 Combat.lastSwing = now
-                if State.instantSwing then tameCooldowns(tool) end
+                if State.instantSwing and now - Combat.lastTame >= 0.5 then
+                    Combat.lastTame = now
+                    tameCooldowns(tool)
+                end
                 pcall(function() tool:Activate() end)
             end
         end
@@ -978,95 +1030,109 @@ local function isHitboxTarget(part)
     if n ~= "Head" and n ~= "HumanoidRootPart" and n ~= "UpperTorso" and n ~= "Torso" then
         return false
     end
-    for _, t in ipairs(humans) do
-        if t.inst == model then
-            return not (State.aimTeam and sameTeam(t.player))
-        end
-    end
-    return false
+    local entry = ESP.byModel[model]
+    if not entry then return false end
+    return not (State.aimTeam and sameTeam(entry.player))
 end
 
 installHooks = function()
-    if hooksInstalled then return end
+    if indexInstalled and (namecallInstalled or not State.aim) then return end
     if type(hookmetamethod) ~= "function" or type(getnamecallmethod) ~= "function" then return end
-    hooksInstalled = true
     local wrap = (type(newcclosure) == "function") and newcclosure or function(f) return f end
     local gameMt = (type(getrawmetatable) == "function") and getrawmetatable(game) or nil
     local rawIndex = gameMt and gameMt.__index or nil
     local rawNamecall = gameMt and gameMt.__namecall or nil
 
-    pcall(function()
-        -- Madium invokes the freshly installed hook once during hookmetamethod itself,
-        -- before it has returned the old function. Seed the upvalue with the raw
-        -- metamethod so that reentrant call never reaches a nil upvalue.
-        local oldIndex = rawIndex
-        local ret = hookmetamethod(game, "__index", wrap(function(self, key)
-            if typeof(self) == "Instance" then
-                if key == "Size" and State.hitbox and self:IsA("BasePart") and isHitboxTarget(self) then
-                    local s = math.max(State.hitboxSize, 1)
-                    return Vector3.new(s, s, s)
-                end
-                local t = Combat.target
-                if t and t.part and t.part.Parent and self:IsA("Mouse") then
-                    local eye = Camera.CFrame.Position
-                    if key == "Hit" then
-                        local d = t.pos - eye
-                        if d.Magnitude > 1e-3 then return CFrame.lookAt(eye, t.pos) end
-                    elseif key == "Target" then
-                        return t.part
-                    elseif key == "UnitRay" then
-                        local d = t.pos - eye
-                        if d.Magnitude > 1e-3 then return Ray.new(eye, d.Unit) end
+    if not indexInstalled then
+        indexInstalled = true
+        pcall(function()
+            -- Madium invokes the freshly installed hook once during hookmetamethod itself,
+            -- before it has returned the old function. Seed the upvalue with the raw
+            -- metamethod so that reentrant call never reaches a nil upvalue.
+            local oldIndex = rawIndex
+            local ret = hookmetamethod(game, "__index", wrap(function(self, key)
+                -- This hook runs for every property read in the game. Keep the idle
+                -- path to a couple of table reads so it costs almost nothing.
+                if State.hitbox or State.aim then
+                    if typeof(self) == "Instance" then
+                        if State.hitbox and key == "Size" and self:IsA("BasePart") and isHitboxTarget(self) then
+                            local s = math.max(State.hitboxSize, 1)
+                            return Vector3.new(s, s, s)
+                        end
+                        if State.aim and self:IsA("Mouse") then
+                            local t = Combat.target
+                            if t and t.part and t.part.Parent then
+                                local eye = Camera.CFrame.Position
+                                if key == "Hit" then
+                                    local d = t.pos - eye
+                                    if d.Magnitude > 1e-3 then return CFrame.lookAt(eye, t.pos) end
+                                elseif key == "Target" then
+                                    return t.part
+                                elseif key == "UnitRay" then
+                                    local d = t.pos - eye
+                                    if d.Magnitude > 1e-3 then return Ray.new(eye, d.Unit) end
+                                end
+                            end
+                        end
                     end
                 end
-            end
-            if type(oldIndex) == "function" then
-                return oldIndex(self, key)
-            end
-            error("OVERDRIVE: missing __index fallback", 2)
-        end))
-        if type(ret) == "function" then oldIndex = ret end
-    end)
+                if type(oldIndex) == "function" then
+                    return oldIndex(self, key)
+                end
+                error("OVERDRIVE: missing __index fallback", 2)
+            end))
+            if type(ret) == "function" then oldIndex = ret end
+        end)
+    end
 
-    pcall(function()
-        local oldNamecall = rawNamecall
-        local ret = hookmetamethod(game, "__namecall", wrap(function(self, ...)
-            local method = getnamecallmethod()
-            local t = Combat.target
-            if t and t.part and t.part.Parent and typeof(self) == "Instance" then
-                if method == "FindPartOnRay" or method == "FindPartOnRayWithIgnoreList" or method == "FindPartOnRayWithWhitelist" then
-                    local args = { ... }
-                    local ray = args[1]
-                    if typeof(ray) == "Ray" and self:IsA("WorldRoot") then
-                        local d = t.pos - ray.Origin
-                        if d.Magnitude > 1e-3 then
-                            args[1] = Ray.new(ray.Origin, d.Unit * math.max(d.Magnitude, 1000))
-                            if type(oldNamecall) == "function" then
-                                return oldNamecall(self, table.unpack(args))
+    if State.aim and not namecallInstalled then
+        namecallInstalled = true
+        pcall(function()
+            local oldNamecall = rawNamecall
+            local ret = hookmetamethod(game, "__namecall", wrap(function(self, ...)
+                -- Idle path: when silent aim is off or there is no target, forward
+                -- straight through without touching getnamecallmethod or allocating.
+                local t = Combat.target
+                if not (State.aim and t and t.part and t.part.Parent) then
+                    if type(oldNamecall) == "function" then return oldNamecall(self, ...) end
+                    error("OVERDRIVE: missing __namecall fallback", 2)
+                end
+                local method = getnamecallmethod()
+                if typeof(self) == "Instance" then
+                    if method == "FindPartOnRay" or method == "FindPartOnRayWithIgnoreList" or method == "FindPartOnRayWithWhitelist" then
+                        local args = { ... }
+                        local ray = args[1]
+                        if typeof(ray) == "Ray" and self:IsA("WorldRoot") then
+                            local d = t.pos - ray.Origin
+                            if d.Magnitude > 1e-3 then
+                                args[1] = Ray.new(ray.Origin, d.Unit * math.max(d.Magnitude, 1000))
+                                if type(oldNamecall) == "function" then
+                                    return oldNamecall(self, table.unpack(args))
+                                end
                             end
                         end
-                    end
-                elseif method == "Raycast" then
-                    local args = { ... }
-                    local origin, dir = args[1], args[2]
-                    if typeof(origin) == "Vector3" and typeof(dir) == "Vector3" then
-                        local d = t.pos - origin
-                        if d.Magnitude > 1e-3 then
-                            args[2] = d.Unit * math.max(d.Magnitude, 1000)
-                            if type(oldNamecall) == "function" then
-                                return oldNamecall(self, table.unpack(args))
+                    elseif method == "Raycast" then
+                        local args = { ... }
+                        local origin, dir = args[1], args[2]
+                        if typeof(origin) == "Vector3" and typeof(dir) == "Vector3" then
+                            local d = t.pos - origin
+                            if d.Magnitude > 1e-3 then
+                                args[2] = d.Unit * math.max(d.Magnitude, 1000)
+                                if type(oldNamecall) == "function" then
+                                    return oldNamecall(self, table.unpack(args))
+                                end
                             end
                         end
                     end
                 end
-            end
-            if type(oldNamecall) == "function" then
-                return oldNamecall(self, ...)
-            end
-            error("OVERDRIVE: missing __namecall fallback", 2)
-        end))
-        if type(ret) == "function" then oldNamecall = ret end
-    end)
+                if type(oldNamecall) == "function" then
+                    return oldNamecall(self, ...)
+                end
+                error("OVERDRIVE: missing __namecall fallback", 2)
+            end))
+            if type(ret) == "function" then oldNamecall = ret end
+        end)
+    end
 end
 -- ── runtime loop ────────────────────────────────────────────────────
 local visAcc, fbApplied = 0, nil
@@ -1097,8 +1163,10 @@ end)
 -- ── movement + auto helpers ─────────────────────────────────────────
 local flyBV, flyBG, flyChar = nil, nil, nil
 local lastSpeedSet, lastJumpSet = false, false
+local savedSpeed, savedJump, speedHum = nil, nil, nil
 local noclipped = {}
 local scavAcc = 0
+local noclipAcc = 0
 
 local function getHum()
     local char = LocalPlayer.Character
@@ -1116,26 +1184,44 @@ end
 
 local function updateSpeedJump(hum)
     if not hum then return end
+    if hum ~= speedHum then
+        speedHum = hum
+        savedSpeed, savedJump = nil, nil
+        lastSpeedSet, lastJumpSet = false, false
+    end
+    -- Never boost a downed / ragdolled character; let the game's crawl speed stand.
+    local downed = hum.Health <= 0 or hum.PlatformStand
     if State.speed then
-        if hum.WalkSpeed ~= State.speedValue then hum.WalkSpeed = State.speedValue end
-        lastSpeedSet = true
+        if not downed then
+            if savedSpeed == nil then savedSpeed = hum.WalkSpeed end
+            if hum.WalkSpeed ~= State.speedValue then hum.WalkSpeed = State.speedValue end
+            lastSpeedSet = true
+        end
     elseif lastSpeedSet then
-        hum.WalkSpeed = 16
+        hum.WalkSpeed = savedSpeed or 16
+        savedSpeed = nil
         lastSpeedSet = false
     end
     if State.jump then
-        if not hum.UseJumpPower then hum.UseJumpPower = true end
-        if hum.JumpPower ~= State.jumpValue then hum.JumpPower = State.jumpValue end
-        lastJumpSet = true
+        if not downed then
+            if savedJump == nil then savedJump = hum.JumpPower end
+            if not hum.UseJumpPower then hum.UseJumpPower = true end
+            if hum.JumpPower ~= State.jumpValue then hum.JumpPower = State.jumpValue end
+            lastJumpSet = true
+        end
     elseif lastJumpSet then
-        hum.JumpPower = 50
+        hum.JumpPower = savedJump or 50
+        savedJump = nil
         lastJumpSet = false
     end
 end
 
-local function updateNoclip(char)
+local function updateNoclip(char, dt)
     if not char then return end
     if State.noclip then
+        noclipAcc += dt or 0
+        if noclipAcc < 0.2 then return end
+        noclipAcc = 0
         for _, d in ipairs(char:GetDescendants()) do
             if d:IsA("BasePart") and d.CanCollide then
                 noclipped[d] = true
@@ -1156,6 +1242,7 @@ local function updateFly(char, root, hum)
         return
     end
     if not root or not hum then stopFly(); return end
+    if hum.PlatformStand or hum.Health <= 0 then stopFly(); return end
     if flyChar ~= char or not flyBV or not flyBV.Parent or not flyBG or not flyBG.Parent then
         stopFly()
         flyChar = char
@@ -1314,7 +1401,7 @@ local moveConn = RunService.Heartbeat:Connect(function(dt)
     local hum, root, char = getHum()
     if hum and root then
         updateSpeedJump(hum)
-        updateNoclip(char)
+        updateNoclip(char, dt)
         updateFly(char, root, hum)
         updateAutoScav(dt, root)
     else
@@ -1324,7 +1411,11 @@ end)
 
 -- ── Visuals tab ─────────────────────────────────────────────────────
 UI.Section("Visuals", "Player ESP")
-UI.Toggle("Visuals", "esp", "Master ESP")
+UI.Toggle("Visuals", "esp", "Master ESP", function(on)
+    if on then
+        print("[OD] ESP on | targets " .. tostring(#humans) .. " | drawing " .. tostring(DRAW))
+    end
+end)
 UI.Toggle("Visuals", "espBox", "Boxes")
 UI.Toggle("Visuals", "espHealth", "Health Bars")
 UI.Toggle("Visuals", "espName", "Names")
@@ -1411,7 +1502,7 @@ end)
 
 -- ── Misc tab ────────────────────────────────────────────────────────
 UI.Section("Misc", "Core")
-UI.Note("Misc", "Passive boot: no metatable hooks, no Instance.new hooks, no service edits. Combat hooks install only when Silent Aim, Kill Aura or Hitbox is switched on.")
+UI.Note("Misc", "Passive boot: no metatable hooks, no Instance.new hooks, no service edits. Silent Aim installs mouse hooks, Hitbox installs the Size hook, Kill Aura installs nothing.")
 UI.Button("Misc", "Unload Hub", function()
     State.esp = false; State.aim = false; State.aura = false; State.hitbox = false
     State.speed = false; State.jump = false; State.infJump = false
@@ -1420,6 +1511,8 @@ UI.Button("Misc", "Unload Hub", function()
     if State.fullbright then State.fullbright = false; pcall(applyFullbright, false) end
     stopFly()
     Combat.target = nil
+    for k, r in pairs(ESP.rows) do destroyRow(r); ESP.rows[k] = nil end
+    if type(cleardrawcache) == "function" then pcall(cleardrawcache) end
     State.unloaded = true
     saveConfig()
     for _, c in ipairs({ moveConn, jumpConn, idleConn }) do
