@@ -1,7 +1,7 @@
 --[[
-    ASYLUM // OVERDRIVE  v2.0.0
+    ASYLUM // OVERDRIVE  v2.0.1
     game : Asylum Life (place 132352755769957)
-    exec : Delta mobile — touch UI, single file, loadstring-ready
+    exec : Madium PC / Delta mobile — touch UI, single file, loadstring-ready
     parts: 1 (this) state+bypass+UI  2 ESP+combat  3 movement+auto+boot
 ]]
 
@@ -17,7 +17,7 @@ local HttpService      = game:GetService("HttpService")
 
 local LocalPlayer = Players.LocalPlayer
 local Camera      = workspace.CurrentCamera
-local VERSION     = "2.0.0"
+local VERSION     = "2.0.1"
 local PLACE_ID    = 132352755769957
 
 local function getGuiParent()
@@ -1054,9 +1054,16 @@ end
 local function installHooks()
     if type(hookmetamethod) ~= "function" or type(getnamecallmethod) ~= "function" then return end
     local wrap = (type(newcclosure) == "function") and newcclosure or function(f) return f end
+    local gameMt = (type(getrawmetatable) == "function") and getrawmetatable(game) or nil
+    local rawIndex = gameMt and gameMt.__index or nil
+    local rawNamecall = gameMt and gameMt.__namecall or nil
 
     pcall(function()
-        local oldIndex = hookmetamethod(game, "__index", wrap(function(self, key)
+        -- Madium invokes the freshly installed hook once during hookmetamethod itself,
+        -- before it has returned the old function. Seed the upvalue with the raw
+        -- metamethod so that reentrant call never reaches a nil upvalue.
+        local oldIndex = rawIndex
+        local ret = hookmetamethod(game, "__index", wrap(function(self, key)
             if typeof(self) == "Instance" then
                 if key == "Size" and State.hitbox and self:IsA("BasePart") and isHitboxTarget(self) then
                     local s = math.max(State.hitboxSize, 1)
@@ -1076,12 +1083,17 @@ local function installHooks()
                     end
                 end
             end
-            return oldIndex(self, key)
+            if type(oldIndex) == "function" then
+                return oldIndex(self, key)
+            end
+            error("OVERDRIVE: missing __index fallback", 2)
         end))
+        if type(ret) == "function" then oldIndex = ret end
     end)
 
     pcall(function()
-        local oldNamecall = hookmetamethod(game, "__namecall", wrap(function(self, ...)
+        local oldNamecall = rawNamecall
+        local ret = hookmetamethod(game, "__namecall", wrap(function(self, ...)
             local method = getnamecallmethod()
             local t = Combat.target
             if t and t.part and t.part.Parent and typeof(self) == "Instance" then
@@ -1092,7 +1104,9 @@ local function installHooks()
                         local d = t.pos - ray.Origin
                         if d.Magnitude > 1e-3 then
                             args[1] = Ray.new(ray.Origin, d.Unit * math.max(d.Magnitude, 1000))
-                            return oldNamecall(self, table.unpack(args))
+                            if type(oldNamecall) == "function" then
+                                return oldNamecall(self, table.unpack(args))
+                            end
                         end
                     end
                 elseif method == "Raycast" then
@@ -1102,13 +1116,19 @@ local function installHooks()
                         local d = t.pos - origin
                         if d.Magnitude > 1e-3 then
                             args[2] = d.Unit * math.max(d.Magnitude, 1000)
-                            return oldNamecall(self, table.unpack(args))
+                            if type(oldNamecall) == "function" then
+                                return oldNamecall(self, table.unpack(args))
+                            end
                         end
                     end
                 end
             end
-            return oldNamecall(self, ...)
+            if type(oldNamecall) == "function" then
+                return oldNamecall(self, ...)
+            end
+            error("OVERDRIVE: missing __namecall fallback", 2)
         end))
+        if type(ret) == "function" then oldNamecall = ret end
     end)
 end
 installHooks()
@@ -1480,7 +1500,7 @@ UI.Button("Misc", "Unload Hub", function()
     print("[Asylum Overdrive] unloaded")
 end, Theme.accent2)
 UI.Section("Misc", "Info")
-UI.Note("Misc", "Asylum Overdrive v" .. VERSION .. " — built for Asylum Life (place " .. PLACE_ID .. "), Delta mobile touch UI. Config autosaves to asylum_overdrive.json.")
+UI.Note("Misc", "Asylum Overdrive v" .. VERSION .. " — built for Asylum Life (place " .. PLACE_ID .. "), Madium / Delta touch UI. Config autosaves to asylum_overdrive.json.")
 
 -- ── boot ────────────────────────────────────────────────────────────
 selectTab("Visuals")
