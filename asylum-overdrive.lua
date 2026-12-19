@@ -1,8 +1,8 @@
 --[[
-    ASYLUM // OVERDRIVE  v2.0.1
+    ASYLUM // OVERDRIVE  v2.1.0
     game : Asylum Life (place 132352755769957)
     exec : Madium PC / Delta mobile — touch UI, single file, loadstring-ready
-    parts: 1 (this) state+bypass+UI  2 ESP+combat  3 movement+auto+boot
+    parts: 1 (this) state+UI  2 ESP+combat  3 movement+auto+boot
 ]]
 
 -- ── services ──────────────────────────────────────────────────────────
@@ -17,7 +17,7 @@ local HttpService      = game:GetService("HttpService")
 
 local LocalPlayer = Players.LocalPlayer
 local Camera      = workspace.CurrentCamera
-local VERSION     = "2.0.1"
+local VERSION     = "2.1.0"
 local PLACE_ID    = 132352755769957
 
 local function getGuiParent()
@@ -36,7 +36,7 @@ local DEFAULTS = {
     -- visuals
     esp = false, espBox = true, espName = true, espDist = true,
     espHealth = true, espTracer = false, espSkeleton = false,
-    espTeam = true, espItems = false, fullbright = false, antiBlur = true,
+    espTeam = true, espItems = false, fullbright = false, antiBlur = false,
     -- combat
     aim = false, aimPart = "Head", aimFov = 120, aimTeam = true,
     aura = false, auraRadius = 14, instantSwing = false,
@@ -45,11 +45,9 @@ local DEFAULTS = {
     speed = false, speedValue = 32, jump = false, jumpValue = 80,
     infJump = false, fly = false, flySpeed = 55, noclip = false,
     -- auto
-    autoEscape = false, serverHop = false, autoScav = false, antiAfk = true,
-    -- misc
-    bypass = true,
+    autoEscape = false, serverHop = false, autoScav = false, antiAfk = false,
 }
-local SAVE_FILE = "asylum_overdrive.json"
+local SAVE_FILE = "asylum_overdrive_v3.json"
 local State = {}
 for k, v in pairs(DEFAULTS) do State[k] = v end
 
@@ -69,95 +67,27 @@ if type(isfile) == "function" and type(readfile) == "function" then
     end)
 end
 
+-- Never resume an active feature on injection. Load preferences only, so the
+-- first observable action is always the user flipping a switch.
+State.esp = false
+State.aim = false
+State.aura = false
+State.hitbox = false
+State.instantSwing = false
+State.speed = false
+State.jump = false
+State.infJump = false
+State.fly = false
+State.noclip = false
+State.autoScav = false
+State.autoEscape = false
+State.antiAfk = false
+State.fullbright = false
+State.antiBlur = false
+
 -- ── anticheat bypass ──────────────────────────────────────────────────
--- Asylum flags non-whitelisted physics objects, probes IsPropertyModified,
--- and listens for BadActionEvent. Reskin our physics, blur the probe.
-local PHYSICS_TYPES = {
-    AlignPosition = true, AlignOrientation = true, BodyForce = true,
-    BodyThrust = true, BodyPosition = true, BodyVelocity = true,
-    BodyGyro = true, BodyAngularVelocity = true, AngularVelocity = true,
-    LineForce = true, VectorForce = true, Torque = true, LinearVelocity = true,
-}
-local WHITELISTED = {
-    ADONIS_FLIGHT_POSITION = true, ADONIS_FLIGHT_GYRO = true,
-    COOL_LINE_FORCE = true, POP_TOOL_LINEARVELOCITY = true,
-    ONYX_SHIELD_LINEARVELOCITY = true, CharacterOrientationGyro = true,
-    CharacterAlignOrientation = true, BACK_BUDDY_POSITION = true,
-    BACK_BUDDY_ORIENTATION = true, CRAZED_POSITION = true,
-    CRAZED_ORIENTATION = true, CARRY_POSITION = true, CARRY_ORIENTATION = true,
-    LotusAlignPosition = true, LotusAlignOrientation = true,
-    DroneAlignPosition = true, DroneAlignOrientation = true,
-    CuffAlignPosition = true, CuffAlignOrientation = true,
-    QuicksilverVelocity = true, PHYSICS_VELOCITY = true,
-}
-
-local Bypass = { installed = false }
-
-local function renamePhysics(inst)
-    local ok, cls = pcall(function() return inst.ClassName end)
-    if not ok or not PHYSICS_TYPES[cls] then return end
-    local ok2, name = pcall(function() return inst.Name end)
-    if ok2 and not WHITELISTED[name] then
-        pcall(function() inst.Name = "PHYSICS_VELOCITY" end)
-    end
-end
-
-function Bypass.Install()
-    if Bypass.installed then return end
-    Bypass.installed = true
-
-    if type(hookfunction) == "function" and type(clonefunction) == "function" then
-        pcall(function()
-            local oldNew = clonefunction(Instance.new)
-            hookfunction(Instance.new, newcclosure(function(className, parent)
-                local inst = oldNew(className, parent)
-                if typeof(inst) == "Instance" then renamePhysics(inst) end
-                return inst
-            end))
-        end)
-        pcall(function()
-            local oldCheck = clonefunction(game.IsPropertyModified)
-            hookfunction(game.IsPropertyModified, newcclosure(function(inst, prop)
-                if typeof(inst) == "Instance" and prop == "Name" then
-                    local ok, cls = pcall(function() return inst.ClassName end)
-                    if ok and cls == "BodyVelocity" then
-                        local ok2, name = pcall(function() return inst.Name end)
-                        if ok2 then return name == " " end
-                    end
-                end
-                return oldCheck(inst, prop)
-            end))
-        end)
-    end
-
-    local function watchCharacter(char)
-        if not char then return end
-        for _, d in ipairs(char:GetDescendants()) do renamePhysics(d) end
-        char.DescendantAdded:Connect(function(d)
-            if State.bypass then renamePhysics(d) end
-        end)
-    end
-    if LocalPlayer.Character then watchCharacter(LocalPlayer.Character) end
-    LocalPlayer.CharacterAdded:Connect(function(char)
-        if State.bypass then watchCharacter(char) end
-    end)
-
-    task.spawn(function()
-        local ok, hm = pcall(game.GetService, game, "HeightmapImporterService")
-        if not ok or not hm then return end
-        local function sweep(child)
-            if child.Name == "BadActionEvent" then
-                pcall(function() child:Destroy() end)
-            end
-        end
-        for _, c in ipairs(hm:GetChildren()) do sweep(c) end
-        hm.ChildAdded:Connect(function(c)
-            if State.bypass then sweep(c) end
-        end)
-    end)
-end
-
-if State.bypass then task.spawn(function() pcall(Bypass.Install) end) end
+-- Boot stays passive: no metatable hooks, no Instance.new hooks, no service
+-- tampering. Combat hooks are installed lazily only when a feature needs them.
 
 -- ── ui toolkit ────────────────────────────────────────────────────────
 local Theme = {
@@ -206,7 +136,7 @@ end
 
 -- ── notifications ─────────────────────────────────────────────────────
 local notifyLayer = mk("ScreenGui", {
-    Name = "AsylumOverdriveNotify", ResetOnSpawn = false,
+    Name = "Notifications", ResetOnSpawn = false,
     IgnoreGuiInset = true, ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
     DisplayOrder = 999,
 }, GuiParent)
@@ -248,7 +178,7 @@ end
 
 -- ── window ────────────────────────────────────────────────────────────
 local gui = mk("ScreenGui", {
-    Name = "AsylumOverdrive", ResetOnSpawn = false,
+    Name = "Interface", ResetOnSpawn = false,
     IgnoreGuiInset = true, ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
     DisplayOrder = 999,
 }, GuiParent)
@@ -568,7 +498,7 @@ if State.espNPC == nil then
 end
 
 local espGui = mk("ScreenGui", {
-    Name = "AsylumOverdriveESP", ResetOnSpawn = false, IgnoreGuiInset = true,
+    Name = "Overlay", ResetOnSpawn = false, IgnoreGuiInset = true,
     ZIndexBehavior = Enum.ZIndexBehavior.Sibling, DisplayOrder = 5,
 }, GuiParent)
 
@@ -925,6 +855,7 @@ mk("UICorner", { CornerRadius = UDim.new(1, 0) }, fovRing)
 stroke(fovRing, Theme.accent, 1, 0.55)
 
 local Combat = { target = nil, lastSwing = 0 }
+local hooksInstalled, installHooks = false, nil
 
 local function partFor(char, partName)
     if partName == "Head" then
@@ -1021,6 +952,10 @@ function Combat.Update(dt, now)
     end
     Combat.target = target
 
+    if (State.aim or State.aura or State.hitbox) and not hooksInstalled and installHooks then
+        pcall(installHooks)
+    end
+
     if State.aura and auraTarget then
         local char = LocalPlayer.Character
         local tool = char and char:FindFirstChildOfClass("Tool")
@@ -1051,8 +986,10 @@ local function isHitboxTarget(part)
     return false
 end
 
-local function installHooks()
+installHooks = function()
+    if hooksInstalled then return end
     if type(hookmetamethod) ~= "function" or type(getnamecallmethod) ~= "function" then return end
+    hooksInstalled = true
     local wrap = (type(newcclosure) == "function") and newcclosure or function(f) return f end
     local gameMt = (type(getrawmetatable) == "function") and getrawmetatable(game) or nil
     local rawIndex = gameMt and gameMt.__index or nil
@@ -1131,12 +1068,8 @@ local function installHooks()
         if type(ret) == "function" then oldNamecall = ret end
     end)
 end
-installHooks()
-
 -- ── runtime loop ────────────────────────────────────────────────────
 local visAcc, fbApplied = 0, nil
-applyAntiBlur()
-refreshRoster(os.clock(), true)
 
 RunService.RenderStepped:Connect(function(dt)
     if State.unloaded then return end
@@ -1478,9 +1411,7 @@ end)
 
 -- ── Misc tab ────────────────────────────────────────────────────────
 UI.Section("Misc", "Core")
-UI.Toggle("Misc", "bypass", "Anti-Cheat Bypass", function(on)
-    if on then task.spawn(function() pcall(Bypass.Install) end) end
-end)
+UI.Note("Misc", "Passive boot: no metatable hooks, no Instance.new hooks, no service edits. Combat hooks install only when Silent Aim, Kill Aura or Hitbox is switched on.")
 UI.Button("Misc", "Unload Hub", function()
     State.esp = false; State.aim = false; State.aura = false; State.hitbox = false
     State.speed = false; State.jump = false; State.infJump = false
@@ -1500,7 +1431,7 @@ UI.Button("Misc", "Unload Hub", function()
     print("[Asylum Overdrive] unloaded")
 end, Theme.accent2)
 UI.Section("Misc", "Info")
-UI.Note("Misc", "Asylum Overdrive v" .. VERSION .. " — built for Asylum Life (place " .. PLACE_ID .. "), Madium / Delta touch UI. Config autosaves to asylum_overdrive.json.")
+UI.Note("Misc", "Asylum Overdrive v" .. VERSION .. " — built for Asylum Life (place " .. PLACE_ID .. "), Madium / Delta touch UI. Config autosaves to asylum_overdrive_v3.json.")
 
 -- ── boot ────────────────────────────────────────────────────────────
 selectTab("Visuals")
