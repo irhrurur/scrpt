@@ -1,191 +1,367 @@
--- Asylum Life flinger v1
--- Passive at load. F3 or click FLING to toggle.
--- Flings unanchored Humanoid characters within radius that this client can simulate.
--- No metatable hooks, no Instance.new hooks, no service edits, no game-state writes while off.
+-- Asylum Life flinger v2
+-- Passive at load. No hooks, no chat commands, no game-state writes while off.
+-- F3 toggles, F4 hides/shows the panel. STEALTH is default; TURBO is opt-in.
+-- Targets unanchored live Humanoids in range. Ownership is only touched once armed.
 
 local Players = game:GetService("Players")
 local UIS = game:GetService("UserInputService")
 local RunService = game:GetService("RunService")
 local LP = Players.LocalPlayer
 
+-- Hot-reload guard: stop a previous copy before installing this one.
+local shared = _G
+if type(getgenv) == "function" then
+    local ok, g = pcall(getgenv)
+    if ok and type(g) == "table" then shared = g end
+end
+if type(shared.__asylumFlingerStop) == "function" then
+    pcall(shared.__asylumFlingerStop)
+end
+local live = true
+local conns = {}
+local function track(conn)
+    conns[#conns + 1] = conn
+    return conn
+end
+local function stop()
+    if not live then return end
+    live = false
+    for i = 1, #conns do
+        pcall(function() conns[i]:Disconnect() end)
+    end
+end
+shared.__asylumFlingerStop = stop
+
 local MODES = { "npc", "players", "all" }
-local mode = "npc"
+local PROFILES = {
+    stealth = {
+        label = "STEALTH",
+        gapMin = 0.19,
+        gapMax = 0.31,
+        firstMin = 0.24,
+        firstMax = 0.40,
+        perPulse = 4,
+        cooldown = 0.85,
+        powerScale = 0.92,
+        powerJitter = 0.10,
+        angleJitter = 0.24,
+        lift = 0.90,
+        spin = 7,
+        ownRetry = 3.0,
+    },
+    turbo = {
+        label = "TURBO",
+        gapMin = 0.065,
+        gapMax = 0.095,
+        firstMin = 0.06,
+        firstMax = 0.10,
+        perPulse = 24,
+        cooldown = 0.18,
+        powerScale = 1.0,
+        powerJitter = 0.05,
+        angleJitter = 0.12,
+        lift = 0.95,
+        spin = 20,
+        ownRetry = 1.0,
+    },
+}
+
+local modeIndex = 1
+local profileName = "stealth"
 local enabled = false
-local radius = 18
+local radius = 20
 local power = 450
-local pulse = 0.12
-local acc = 0
-local flungNow = 0
+local nextPulse = 0
+local lastCount = 0
 
-local toggleBtn, modeBtn, statusLbl, radiusBox, powerBox, panel
-local npcs = {}
+local tracked = {}
+local lastHit = {}
+local ownerAt = {}
+local owned = {}
+local tracking = false
 
-local function addNpc(h)
-    local m = h.Parent
-    if m and m:IsA("Model") then npcs[m] = true end
+local screen, panel
+local toggleBtn, modeBtn, profileBtn, statusLbl, radiusBox, powerBox
+
+local function addModel(model)
+    if model and model:IsA("Model") then tracked[model] = true end
 end
 
-pcall(function()
-    for _, d in ipairs(workspace:GetDescendants()) do
-        if d:IsA("Humanoid") then addNpc(d) end
-    end
-end)
-workspace.DescendantAdded:Connect(function(d)
-    if d:IsA("Humanoid") then addNpc(d) end
-end)
-workspace.DescendantRemoving:Connect(function(d)
-    if d:IsA("Model") then npcs[d] = nil end
-end)
+local function addHumanoid(h)
+    local m = h.Parent
+    if m and m:IsA("Model") then tracked[m] = true end
+end
+
+local function forgetModel(model)
+    if model == nil then return end
+    tracked[model] = nil
+    lastHit[model] = nil
+    ownerAt[model] = nil
+    owned[model] = nil
+end
+
+-- No workspace scan and no workspace connections until first arm.
+local function ensureTracker()
+    if tracking then return end
+    tracking = true
+    pcall(function()
+        for _, d in ipairs(workspace:GetDescendants()) do
+            if d:IsA("Humanoid") then addHumanoid(d) end
+        end
+    end)
+    track(workspace.DescendantAdded:Connect(function(d)
+        if d:IsA("Humanoid") then
+            addHumanoid(d)
+        elseif d:IsA("Model") and d:FindFirstChildOfClass("Humanoid") then
+            addModel(d)
+        end
+    end))
+    track(workspace.DescendantRemoving:Connect(function(d)
+        if d:IsA("Model") then
+            forgetModel(d)
+        elseif d:IsA("Humanoid") then
+            forgetModel(d.Parent)
+        end
+    end))
+end
 
 local function getOrigin()
     local char = LP.Character
-    local root = char and (char:FindFirstChild("HumanoidRootPart") or char:FindFirstChild("Head"))
-    return root and root.Position
+    if not char then return nil end
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    if hum and (hum.Health <= 0 or hum.PlatformStand) then return nil end
+    local root = char:FindFirstChild("HumanoidRootPart") or char:FindFirstChild("Head")
+    return root and root.Position or nil
 end
 
-local function flingPart(root, origin)
-    local pos = root.Position
-    local dir = pos - origin
-    dir = Vector3.new(dir.X, 0, dir.Z)
-    if dir.Magnitude < 0.05 then
-        dir = Vector3.new(math.random(-100, 100) / 100, 0, math.random(-100, 100) / 100)
-    end
-    dir = dir.Unit
-    local v = dir * power + Vector3.new(0, power, 0)
-
-    pcall(function()
-        if root.CanSetNetworkOwnership and root:CanSetNetworkOwnership() then
-            root:SetNetworkOwner(LP)
-        end
+local function ensureOwnership(model, root, now, prof)
+    if owned[model] then return end
+    local t = ownerAt[model]
+    if t and now - t < prof.ownRetry then return end
+    ownerAt[model] = now
+    local ok, can = pcall(function()
+        return root:CanSetNetworkOwnership()
     end)
-    pcall(function() root.AssemblyLinearVelocity = v end)
-    pcall(function() root.Velocity = v end)
+    if ok and can then
+        local claimed = pcall(function()
+            root:SetNetworkOwner(LP)
+        end)
+        if claimed then owned[model] = true end
+    end
+end
+
+local function flingRoot(root, origin, prof)
+    local pos = root.Position
+    local dx = pos.X - origin.X
+    local dz = pos.Z - origin.Z
+    local planar = math.sqrt(dx * dx + dz * dz)
+    if planar < 0.05 then
+        local a = math.random() * math.pi * 2
+        dx, dz, planar = math.cos(a), math.sin(a), 1
+    end
+    dx /= planar
+    dz /= planar
+
+    local turn = (math.random() - 0.5) * 2 * prof.angleJitter
+    local c, s = math.cos(turn), math.sin(turn)
+    local ux = dx * c - dz * s
+    local uz = dx * s + dz * c
+
+    local p = power * prof.powerScale * (1 + (math.random() - 0.5) * 2 * prof.powerJitter)
+    local v = Vector3.new(ux * p, p * prof.lift, uz * p)
+    local spin = prof.spin
+    local av = Vector3.new(
+        (math.random() - 0.5) * spin,
+        (math.random() - 0.5) * spin,
+        (math.random() - 0.5) * spin
+    )
+
+    local ok = pcall(function()
+        root.AssemblyLinearVelocity = v
+    end)
+    if ok then
+        pcall(function()
+            root.AssemblyAngularVelocity = av
+        end)
+    end
+    return ok
+end
+
+local function collectCandidates(origin, prof, now, playerChars, radiusSq)
+    local list = {}
+
+    local function consider(model)
+        if model == nil or model == LP.Character then return end
+        local last = lastHit[model]
+        if last and now - last < prof.cooldown then return end
+        local hum = model:FindFirstChildOfClass("Humanoid")
+        if not hum or hum.Health <= 0 then return end
+        local root = model:FindFirstChild("HumanoidRootPart")
+        if not root or root.Anchored then return end
+        local delta = root.Position - origin
+        local d2 = delta.X * delta.X + delta.Y * delta.Y + delta.Z * delta.Z
+        if d2 > radiusSq then return end
+        list[#list + 1] = { model = model, root = root, d2 = d2 }
+    end
+
+    local mode = MODES[modeIndex]
+    if mode == "npc" or mode == "all" then
+        for model in pairs(tracked) do
+            if model.Parent and not playerChars[model] then
+                consider(model)
+            end
+        end
+    end
+    if mode == "players" or mode == "all" then
+        for char in pairs(playerChars) do
+            consider(char)
+        end
+    end
+
+    table.sort(list, function(a, b)
+        return a.d2 < b.d2
+    end)
+    return list
 end
 
 local function pulseNow()
     local origin = getOrigin()
     if not origin then return 0 end
+    local prof = PROFILES[profileName]
+    if not prof then return 0 end
+
+    local now = os.clock()
+    local playerChars = {}
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr ~= LP then
+            local char = plr.Character
+            if char then playerChars[char] = true end
+        end
+    end
+
+    local list = collectCandidates(origin, prof, now, playerChars, radius * radius)
+    local limit = math.min(#list, prof.perPulse)
     local count = 0
-    local seen = {}
-
-    if mode == "npc" or mode == "all" then
-        for model in pairs(npcs) do
-            if model.Parent then
-                if model ~= LP.Character and Players:GetPlayerFromCharacter(model) == nil and not seen[model] then
-                    seen[model] = true
-                    local hum = model:FindFirstChildOfClass("Humanoid")
-                    local root = model:FindFirstChild("HumanoidRootPart")
-                    if hum and root and hum.Health > 0 then
-                        if (root.Position - origin).Magnitude <= radius then
-                            flingPart(root, origin)
-                            count += 1
-                        end
-                    end
-                end
-            end
+    for i = 1, limit do
+        local entry = list[i]
+        local model = entry.model
+        local root = entry.root
+        lastHit[model] = now
+        ensureOwnership(model, root, now, prof)
+        if flingRoot(root, origin, prof) then
+            count += 1
         end
     end
-
-    if mode == "players" or mode == "all" then
-        for _, plr in ipairs(Players:GetPlayers()) do
-            if plr ~= LP then
-                local char = plr.Character
-                if char and not seen[char] then
-                    seen[char] = true
-                    local hum = char:FindFirstChildOfClass("Humanoid")
-                    local root = char:FindFirstChild("HumanoidRootPart")
-                    if hum and root and hum.Health > 0 and (root.Position - origin).Magnitude <= radius then
-                        flingPart(root, origin)
-                        count += 1
-                    end
-                end
-            end
-        end
-    end
-
     return count
 end
 
-RunService.Heartbeat:Connect(function(dt)
-    if not enabled then
-        acc = 0
-        return
-    end
-    acc += dt
-    if acc < pulse then return end
-    acc = 0
-    local ok, n = pcall(pulseNow)
-    if ok then flungNow = n end
-end)
+local function scheduleArm(prof)
+    nextPulse = os.clock() + prof.firstMin + math.random() * (prof.firstMax - prof.firstMin)
+end
+
+local function setText(inst, value)
+    if inst and inst.Text ~= value then inst.Text = value end
+end
 
 local function paint()
+    local prof = PROFILES[profileName]
+    if not prof then return end
     if toggleBtn then
-        toggleBtn.Text = enabled and "FLING ON" or "FLING OFF"
-        if enabled then
-            toggleBtn.TextColor3 = Color3.fromRGB(255, 92, 122)
-        else
-            toggleBtn.TextColor3 = Color3.fromRGB(190, 195, 205)
-        end
+        setText(toggleBtn, enabled and "FLING ON" or "FLING OFF")
+        local col = enabled and Color3.fromRGB(255, 92, 122) or Color3.fromRGB(190, 195, 205)
+        if toggleBtn.TextColor3 ~= col then toggleBtn.TextColor3 = col end
     end
     if modeBtn then
-        modeBtn.Text = "MODE " .. string.upper(mode)
+        setText(modeBtn, "MODE " .. string.upper(MODES[modeIndex]))
+    end
+    if profileBtn then
+        setText(profileBtn, prof.label)
+        local col = profileName == "stealth"
+            and Color3.fromRGB(110, 200, 255)
+            or Color3.fromRGB(255, 184, 90)
+        if profileBtn.TextColor3 ~= col then profileBtn.TextColor3 = col end
     end
     if statusLbl then
-        local head = enabled and ("flung " .. tostring(flungNow)) or "idle"
-        statusLbl.Text = head .. "   r" .. tostring(radius) .. "  p" .. tostring(power)
-    end
-    if radiusBox then
-        radiusBox.PlaceholderText = "radius " .. tostring(radius)
-    end
-    if powerBox then
-        powerBox.PlaceholderText = "power " .. tostring(power)
+        local head
+        if enabled then
+            head = "armed " .. tostring(lastCount)
+        elseif lastCount < 0 then
+            head = "downed"
+        else
+            head = "standby"
+        end
+        setText(statusLbl, head .. "  r" .. radius .. "  p" .. power)
     end
 end
 
 local function setEnabled(v)
-    enabled = v and true or false
-    acc = 0
-    if enabled then
-        local ok, n = pcall(pulseNow)
-        if ok then flungNow = n end
-        print("[flinger] on | mode " .. mode .. " | radius " .. radius .. " | power " .. power)
+    local want = v and true or false
+    if want == enabled then
+        paint()
+        return
+    end
+    if want then
+        if not getOrigin() then
+            enabled = false
+            lastCount = -1
+            paint()
+            return
+        end
+        ensureTracker()
+        enabled = true
+        lastCount = 0
+        scheduleArm(PROFILES[profileName])
     else
-        print("[flinger] off")
+        enabled = false
+        lastCount = 0
     end
     paint()
 end
 
 local function cycleMode()
-    local idx = 1
-    for i, v in ipairs(MODES) do
-        if v == mode then idx = i break end
-    end
-    idx = (idx % #MODES) + 1
-    mode = MODES[idx]
+    modeIndex = (modeIndex % #MODES) + 1
     paint()
-    print("[flinger] mode " .. mode)
+end
+
+local function cycleProfile()
+    profileName = profileName == "stealth" and "turbo" or "stealth"
+    if enabled then scheduleArm(PROFILES[profileName]) end
+    paint()
 end
 
 local function setRadius(n)
     radius = math.clamp(math.floor(n + 0.5), 1, 200)
+    if radiusBox then radiusBox.PlaceholderText = "r " .. radius end
     paint()
-    print("[flinger] radius " .. radius)
 end
 
 local function setPower(n)
     power = math.clamp(math.floor(n + 0.5), 50, 5000)
+    if powerBox then powerBox.PlaceholderText = "p " .. power end
     paint()
-    print("[flinger] power " .. power)
 end
+
+track(RunService.Heartbeat:Connect(function()
+    if not live or not enabled then return end
+    local now = os.clock()
+    if now < nextPulse then return end
+    local prof = PROFILES[profileName]
+    if not prof then return end
+    local ok, n = pcall(pulseNow)
+    lastCount = ok and n or 0
+    nextPulse = os.clock() + prof.gapMin + math.random() * (prof.gapMax - prof.gapMin)
+end))
 
 local function guiParent()
     if type(gethui) == "function" then
         local ok, h = pcall(gethui)
         if ok and h then return h end
     end
-    local ok, cg = pcall(function() return game:GetService("CoreGui") end)
+    local ok, cg = pcall(function()
+        return game:GetService("CoreGui")
+    end)
     if ok and cg then return cg end
-    return nil
+    return LP:FindFirstChild("PlayerGui")
 end
 
 local function corner(inst, r)
@@ -196,12 +372,19 @@ end
 
 local function dropOldGui()
     local roots = {}
-    local h = guiParent()
-    if h then roots[#roots + 1] = h end
-    local ok, cg = pcall(function() return game:GetService("CoreGui") end)
-    if ok and cg then roots[#roots + 1] = cg end
-    local pg = LP:FindFirstChild("PlayerGui")
-    if pg then roots[#roots + 1] = pg end
+    local seen = {}
+    local function addRoot(root)
+        if root and not seen[root] then
+            seen[root] = true
+            roots[#roots + 1] = root
+        end
+    end
+    addRoot(guiParent())
+    local ok, cg = pcall(function()
+        return game:GetService("CoreGui")
+    end)
+    if ok then addRoot(cg) end
+    addRoot(LP:FindFirstChild("PlayerGui"))
     for i = 1, #roots do
         local kids = roots[i]:GetChildren()
         for j = 1, #kids do
@@ -223,21 +406,21 @@ pcall(function()
     gui.DisplayOrder = 999
     gui.Enabled = true
     gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
-
     local parent = guiParent()
+    local attached = false
     if parent then
-        local ok = pcall(function() gui.Parent = parent end)
-        if not ok then parent = nil end
+        attached = pcall(function() gui.Parent = parent end)
     end
-    if not parent then
+    if not attached then
         gui.Parent = LP:WaitForChild("PlayerGui")
     end
+    screen = gui
 
     local p = Instance.new("Frame")
     p.Name = "FlingPanel"
     p.AnchorPoint = Vector2.new(0, 0.5)
     p.Position = UDim2.new(0, 14, 0.5, 140)
-    p.Size = UDim2.fromOffset(156, 144)
+    p.Size = UDim2.fromOffset(164, 144)
     p.BackgroundColor3 = Color3.fromRGB(15, 17, 22)
     p.BackgroundTransparency = 0.06
     p.BorderSizePixel = 0
@@ -252,7 +435,7 @@ pcall(function()
     tb.Selectable = false
     tb.AutoButtonColor = false
     tb.Position = UDim2.fromOffset(6, 6)
-    tb.Size = UDim2.new(1, -12, 0, 38)
+    tb.Size = UDim2.new(1, -12, 0, 34)
     tb.BackgroundColor3 = Color3.fromRGB(26, 29, 36)
     tb.BorderSizePixel = 0
     tb.Font = Enum.Font.GothamBold
@@ -268,8 +451,8 @@ pcall(function()
     mb.Active = true
     mb.Selectable = false
     mb.AutoButtonColor = false
-    mb.Position = UDim2.fromOffset(6, 48)
-    mb.Size = UDim2.new(1, -12, 0, 24)
+    mb.Position = UDim2.fromOffset(6, 44)
+    mb.Size = UDim2.new(1, -12, 0, 22)
     mb.BackgroundColor3 = Color3.fromRGB(26, 29, 36)
     mb.BorderSizePixel = 0
     mb.Font = Enum.Font.GothamBold
@@ -280,51 +463,68 @@ pcall(function()
     corner(mb, 6)
     modeBtn = mb
 
+    local pb = Instance.new("TextButton")
+    pb.Name = "Profile"
+    pb.Active = true
+    pb.Selectable = false
+    pb.AutoButtonColor = false
+    pb.Position = UDim2.fromOffset(6, 70)
+    pb.Size = UDim2.new(1, -12, 0, 22)
+    pb.BackgroundColor3 = Color3.fromRGB(26, 29, 36)
+    pb.BorderSizePixel = 0
+    pb.Font = Enum.Font.GothamBold
+    pb.TextSize = 11
+    pb.TextColor3 = Color3.fromRGB(110, 200, 255)
+    pb.Text = "STEALTH"
+    pb.Parent = p
+    corner(pb, 6)
+    profileBtn = pb
+
     local rb = Instance.new("TextBox")
     rb.Name = "Radius"
     rb.Active = true
     rb.ClearTextOnFocus = true
-    rb.Position = UDim2.fromOffset(6, 76)
-    rb.Size = UDim2.new(1, -12, 0, 22)
+    rb.Position = UDim2.fromOffset(6, 96)
+    rb.Size = UDim2.fromOffset(71, 22)
     rb.BackgroundColor3 = Color3.fromRGB(26, 29, 36)
     rb.BorderSizePixel = 0
     rb.Font = Enum.Font.Gotham
     rb.TextSize = 11
     rb.TextColor3 = Color3.fromRGB(230, 235, 245)
-    rb.PlaceholderText = "radius " .. tostring(radius)
+    rb.PlaceholderText = "r " .. radius
     rb.PlaceholderColor3 = Color3.fromRGB(110, 118, 130)
     rb.Text = ""
     rb.Parent = p
     corner(rb, 5)
     radiusBox = rb
 
-    local pb = Instance.new("TextBox")
-    pb.Name = "Power"
-    pb.Active = true
-    pb.ClearTextOnFocus = true
-    pb.Position = UDim2.fromOffset(6, 100)
-    pb.Size = UDim2.new(1, -12, 0, 22)
-    pb.BackgroundColor3 = Color3.fromRGB(26, 29, 36)
-    pb.BorderSizePixel = 0
-    pb.Font = Enum.Font.Gotham
-    pb.TextSize = 11
-    pb.TextColor3 = Color3.fromRGB(230, 235, 245)
-    pb.PlaceholderText = "power " .. tostring(power)
-    pb.PlaceholderColor3 = Color3.fromRGB(110, 118, 130)
-    pb.Text = ""
-    pb.Parent = p
-    corner(pb, 5)
-    powerBox = pb
+    local wb = Instance.new("TextBox")
+    wb.Name = "Power"
+    wb.Active = true
+    wb.ClearTextOnFocus = true
+    wb.Position = UDim2.fromOffset(85, 96)
+    wb.Size = UDim2.fromOffset(71, 22)
+    wb.BackgroundColor3 = Color3.fromRGB(26, 29, 36)
+    wb.BorderSizePixel = 0
+    wb.Font = Enum.Font.Gotham
+    wb.TextSize = 11
+    wb.TextColor3 = Color3.fromRGB(230, 235, 245)
+    wb.PlaceholderText = "p " .. power
+    wb.PlaceholderColor3 = Color3.fromRGB(110, 118, 130)
+    wb.Text = ""
+    wb.Parent = p
+    corner(wb, 5)
+    powerBox = wb
 
     local sl = Instance.new("TextLabel")
     sl.Name = "Status"
     sl.BackgroundTransparency = 1
-    sl.Position = UDim2.new(0, 0, 1, 2)
-    sl.Size = UDim2.new(1, 0, 0, 12)
+    sl.Position = UDim2.new(0, 8, 1, -20)
+    sl.Size = UDim2.new(1, -16, 0, 12)
     sl.Font = Enum.Font.Gotham
     sl.TextSize = 9
     sl.TextColor3 = Color3.fromRGB(140, 148, 160)
-    sl.Text = "idle"
+    sl.Text = "standby"
     sl.Parent = p
     statusLbl = sl
 
@@ -350,20 +550,26 @@ pcall(function()
         end
     end
 
-    tb.InputBegan:Connect(dragBegin)
-    tb.InputEnded:Connect(dragEnd)
-    mb.InputBegan:Connect(dragBegin)
-    mb.InputEnded:Connect(dragEnd)
+    local function bindDrag(btn)
+        btn.InputBegan:Connect(dragBegin)
+        btn.InputEnded:Connect(dragEnd)
+    end
 
-    UIS.InputChanged:Connect(function(input)
-        if not dragging then return end
+    bindDrag(tb)
+    bindDrag(mb)
+    bindDrag(pb)
+
+    track(UIS.InputChanged:Connect(function(input)
+        if not live or not dragging then return end
         if input.UserInputType ~= Enum.UserInputType.MouseMovement
         and input.UserInputType ~= Enum.UserInputType.Touch then return end
         local delta = input.Position - dragStart
         if math.abs(delta.X) + math.abs(delta.Y) > 4 then moved = true end
-        p.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X,
-            startPos.Y.Scale, startPos.Y.Offset + delta.Y)
-    end)
+        p.Position = UDim2.new(
+            startPos.X.Scale, startPos.X.Offset + delta.X,
+            startPos.Y.Scale, startPos.Y.Offset + delta.Y
+        )
+    end))
 
     tb.Activated:Connect(function()
         if not moved then setEnabled(not enabled) end
@@ -375,55 +581,43 @@ pcall(function()
         moved = false
     end)
 
+    pb.Activated:Connect(function()
+        if not moved then cycleProfile() end
+        moved = false
+    end)
+
     rb.FocusLost:Connect(function()
         local n = tonumber((rb.Text or ""):match("%-?%d+%.?%d*") or "")
         if n then setRadius(n) end
         rb.Text = ""
     end)
 
-    pb.FocusLost:Connect(function()
-        local n = tonumber((pb.Text or ""):match("%-?%d+%.?%d*") or "")
+    wb.FocusLost:Connect(function()
+        local n = tonumber((wb.Text or ""):match("%-?%d+%.?%d*") or "")
         if n then setPower(n) end
-        pb.Text = ""
+        wb.Text = ""
     end)
 end)
 
 task.spawn(function()
-    while true do
+    while live do
         task.wait(0.2)
-        paint()
+        if live and screen and screen.Enabled then paint() end
     end
 end)
 
-UIS.InputBegan:Connect(function(input)
+track(UIS.InputBegan:Connect(function(input, processed)
+    if not live or processed then return end
     if input.UserInputType ~= Enum.UserInputType.Keyboard then return end
     if radiusBox and radiusBox:IsFocused() then return end
     if powerBox and powerBox:IsFocused() then return end
-    if input.KeyCode == Enum.KeyCode.F3 then
+    local key = input.KeyCode
+    if key == Enum.KeyCode.F3 then
         setEnabled(not enabled)
+    elseif key == Enum.KeyCode.F4 and screen then
+        screen.Enabled = not screen.Enabled
+        if screen.Enabled then paint() end
     end
-end)
+end))
 
-LP.Chatted:Connect(function(msg)
-    local low = msg:lower()
-    local cmd, arg = low:match("^[;!]fling%s*(%a*)%s*(.-)%s*$")
-    if not cmd and arg == nil then return end
-    if cmd == "on" then
-        setEnabled(true)
-    elseif cmd == "off" then
-        setEnabled(false)
-    elseif cmd == "mode" then
-        if arg == "npc" or arg == "players" or arg == "all" then
-            mode = arg
-            paint()
-            print("[flinger] mode " .. mode)
-        end
-    else
-        local rn = tonumber(low:match("^[;!]fling%s+radius%s+(%d+)"))
-        if rn then setRadius(rn) return end
-        local pn = tonumber(low:match("^[;!]fling%s+power%s+(%d+)"))
-        if pn then setPower(pn) return end
-    end
-end)
-
-print("[flinger] v1 loaded | passive | F3 toggles | mode " .. mode .. " | r" .. radius .. " p" .. power)
+print("[flinger] v2 | passive | stealth | F3 arm | F4 panel")
