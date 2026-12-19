@@ -1,7 +1,8 @@
--- Asylum Life speed control v4
+-- Asylum Life speed control v5
 -- Active at 32 on load. Enforces WalkSpeed on three channels, auto-falls back
 -- to velocity mode if the game keeps resetting WalkSpeed.
--- Left click pill: cycle 16/24/32/48/64.  Right click: 16.  Drag: move.
+-- Panel: click the number to cycle 16/24/32/48/64. Type any number in the box,
+-- press Enter. Right click the number: 16. Drag the panel to move it.
 -- RightShift / F2: cycle.  Chat: ;speed N | ;speed off | ;speed mode vel|ws
 
 local Players = game:GetService("Players")
@@ -14,9 +15,12 @@ local target = 32
 local mode = "ws"
 local hum, hrp
 local conns = {}
-local btn, liveLbl
+local numBtn, numLbl, liveLbl, box, panel
 local fails = 0
 local autoSwitched = false
+
+local ACCENT = Color3.fromRGB(80, 255, 160)
+local DIM = Color3.fromRGB(190, 195, 205)
 
 local function wipe()
     for i = 1, #conns do
@@ -26,13 +30,9 @@ local function wipe()
 end
 
 local function paint()
-    if btn then
-        btn.Text = "SPD " .. tostring(target)
-        if target > 16 then
-            btn.TextColor3 = Color3.fromRGB(80, 255, 160)
-        else
-            btn.TextColor3 = Color3.fromRGB(190, 195, 205)
-        end
+    if numLbl then
+        numLbl.Text = "SPD " .. tostring(target)
+        numLbl.TextColor3 = (target > 16) and ACCENT or DIM
     end
     if liveLbl then
         local live = "--"
@@ -115,7 +115,7 @@ if LP.Character then
 end
 
 local function setTarget(n)
-    target = math.clamp(math.floor(n + 0.5), 16, 120)
+    target = math.clamp(math.floor(n + 0.5), 1, 500)
     enforce()
     paint()
     print("[speed] target " .. tostring(target))
@@ -142,6 +142,12 @@ local function guiParent()
     return nil
 end
 
+local function corner(inst, r)
+    local c = Instance.new("UICorner")
+    c.CornerRadius = UDim.new(0, r)
+    c.Parent = inst
+end
+
 pcall(function()
     local gui = Instance.new("ScreenGui")
     gui.Name = "Info"
@@ -160,56 +166,103 @@ pcall(function()
         gui.Parent = LP:WaitForChild("PlayerGui")
     end
 
-    local b = Instance.new("TextButton")
-    b.Name = "Speed"
-    b.Active = true
-    b.Selectable = false
-    b.AnchorPoint = Vector2.new(0, 0.5)
-    b.Position = UDim2.new(0, 14, 0.5, 0)
-    b.Size = UDim2.fromOffset(118, 46)
-    b.BackgroundColor3 = Color3.fromRGB(15, 17, 22)
-    b.BackgroundTransparency = 0.06
-    b.BorderSizePixel = 0
-    b.AutoButtonColor = false
-    b.Font = Enum.Font.GothamBold
-    b.TextSize = 15
-    b.TextColor3 = Color3.fromRGB(80, 255, 160)
-    b.Text = "SPD " .. tostring(target)
-    b.Parent = gui
+    local p = Instance.new("Frame")
+    p.Name = "SpeedPanel"
+    p.AnchorPoint = Vector2.new(0, 0.5)
+    p.Position = UDim2.new(0, 14, 0.5, 0)
+    p.Size = UDim2.fromOffset(132, 92)
+    p.BackgroundColor3 = Color3.fromRGB(15, 17, 22)
+    p.BackgroundTransparency = 0.06
+    p.BorderSizePixel = 0
+    p.Active = true
+    p.Parent = gui
+    corner(p, 10)
+    panel = p
 
-    local corner = Instance.new("UICorner")
-    corner.CornerRadius = UDim.new(0, 10)
-    corner.Parent = b
+    local nb = Instance.new("TextButton")
+    nb.Name = "Speed"
+    nb.Active = true
+    nb.Selectable = false
+    nb.AutoButtonColor = false
+    nb.BackgroundTransparency = 1
+    nb.Size = UDim2.new(1, 0, 0, 56)
+    nb.Text = ""
+    nb.Parent = p
+    numBtn = nb
 
-    local lbl = Instance.new("TextLabel")
-    lbl.Name = "Live"
-    lbl.BackgroundTransparency = 1
-    lbl.Position = UDim2.new(0, 0, 1, -16)
-    lbl.Size = UDim2.new(1, 0, 0, 14)
-    lbl.Font = Enum.Font.Gotham
-    lbl.TextSize = 10
-    lbl.TextColor3 = Color3.fromRGB(140, 148, 160)
-    lbl.Text = "live --   WS"
-    lbl.Parent = b
+    local nl = Instance.new("TextLabel")
+    nl.BackgroundTransparency = 1
+    nl.Position = UDim2.new(0, 0, 0, 6)
+    nl.Size = UDim2.new(1, 0, 0, 30)
+    nl.Font = Enum.Font.GothamBold
+    nl.TextSize = 18
+    nl.TextColor3 = ACCENT
+    nl.Text = "SPD " .. tostring(target)
+    nl.Parent = nb
+    numLbl = nl
 
-    btn = b
-    liveLbl = lbl
+    local ll = Instance.new("TextLabel")
+    ll.BackgroundTransparency = 1
+    ll.Position = UDim2.new(0, 0, 0, 36)
+    ll.Size = UDim2.new(1, 0, 0, 14)
+    ll.Font = Enum.Font.Gotham
+    ll.TextSize = 10
+    ll.TextColor3 = Color3.fromRGB(140, 148, 160)
+    ll.Text = "live --   WS"
+    ll.Parent = nb
+    liveLbl = ll
+
+    local tb = Instance.new("TextBox")
+    tb.Name = "Custom"
+    tb.Active = true
+    tb.ClearTextOnFocus = true
+    tb.Position = UDim2.new(0, 6, 1, -32)
+    tb.Size = UDim2.new(1, -12, 0, 26)
+    tb.BackgroundColor3 = Color3.fromRGB(26, 29, 36)
+    tb.BackgroundTransparency = 0
+    tb.BorderSizePixel = 0
+    tb.Font = Enum.Font.Gotham
+    tb.TextSize = 12
+    tb.TextColor3 = Color3.fromRGB(230, 235, 245)
+    tb.PlaceholderText = "type number"
+    tb.PlaceholderColor3 = Color3.fromRGB(110, 118, 130)
+    tb.Text = ""
+    tb.Parent = p
+    corner(tb, 6)
+    box = tb
+
     paint()
 
     local dragging, moved = false, false
     local dragStart, startPos
 
-    b.InputBegan:Connect(function(input)
+    local function dragBegin(input)
         if input.UserInputType == Enum.UserInputType.MouseButton1
         or input.UserInputType == Enum.UserInputType.Touch then
             dragging = true
             moved = false
             dragStart = input.Position
-            startPos = b.Position
-        elseif input.UserInputType == Enum.UserInputType.MouseButton2 then
-            setTarget(16)
+            startPos = p.Position
         end
+    end
+
+    local function dragEnd(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1
+        or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = false
+        end
+    end
+
+    p.InputBegan:Connect(dragBegin)
+    nb.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton2 then
+            setTarget(16)
+            return
+        end
+        dragBegin(input)
     end)
+    p.InputEnded:Connect(dragEnd)
+    nb.InputEnded:Connect(dragEnd)
 
     UIS.InputChanged:Connect(function(input)
         if not dragging then return end
@@ -217,20 +270,29 @@ pcall(function()
         and input.UserInputType ~= Enum.UserInputType.Touch then return end
         local delta = input.Position - dragStart
         if math.abs(delta.X) + math.abs(delta.Y) > 4 then moved = true end
-        b.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X,
+        p.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X,
             startPos.Y.Scale, startPos.Y.Offset + delta.Y)
     end)
 
-    UIS.InputEnded:Connect(function(input)
-        if input.UserInputType == Enum.UserInputType.MouseButton1
-        or input.UserInputType == Enum.UserInputType.Touch then
-            dragging = false
-        end
-    end)
-
-    b.Activated:Connect(function()
+    nb.Activated:Connect(function()
         if not moved then cycle() end
         moved = false
+    end)
+
+    local function commit()
+        local n = tonumber((tb.Text or ""):match("-?%d+%.?%d*") or "")
+        if n then
+            setTarget(n)
+        end
+        tb.Text = ""
+    end
+
+    tb.FocusLost:Connect(function(enterPressed)
+        commit()
+    end)
+
+    tb.FocusLost:Connect(function()
+        paint()
     end)
 end)
 
@@ -271,4 +333,4 @@ LP.Chatted:Connect(function(msg)
     end
 end)
 
-print("[speed] v4 loaded | target " .. tostring(target) .. " | right-click resets, ;speed mode vel for velocity")
+print("[speed] v5 loaded | target " .. tostring(target) .. " | type any number in the box")
