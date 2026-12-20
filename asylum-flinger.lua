@@ -1,86 +1,118 @@
--- Asylum Life flinger v2
+-- Asylum Life flinger v3
 -- Passive at load. No hooks, no chat commands, no game-state writes while off.
 -- F3 toggles, F4 hides/shows the panel. STEALTH is default; TURBO is opt-in.
--- Targets unanchored live Humanoids in range. Ownership is only touched once armed.
+-- Asylum Life only: NPCs are anchored with infinite mass, so the real targets are
+-- players. Fling uses a short PhysicsRepRootRef weld pulse on our own root plus
+-- a collision strike, then restores our root to where it started.
 
 local Players = game:GetService("Players")
 local UIS = game:GetService("UserInputService")
 local RunService = game:GetService("RunService")
 local LP = Players.LocalPlayer
 
+local ASYLUM_PLACE = 132352755769957
+local placeOk = game.PlaceId == ASYLUM_PLACE
+
 -- Hot-reload guard: stop a previous copy before installing this one.
-local shared = _G
+local sharedEnv = _G
 if type(getgenv) == "function" then
     local ok, g = pcall(getgenv)
-    if ok and type(g) == "table" then shared = g end
+    if ok and type(g) == "table" then sharedEnv = g end
 end
-if type(shared.__asylumFlingerStop) == "function" then
-    pcall(shared.__asylumFlingerStop)
+if type(sharedEnv.__asylumFlingerStop) == "function" then
+    pcall(sharedEnv.__asylumFlingerStop)
 end
+
 local live = true
+local enabled = false
 local conns = {}
+local screen = nil
+local activeRestore = nil
+
 local function track(conn)
     conns[#conns + 1] = conn
     return conn
 end
+
 local function stop()
     if not live then return end
     live = false
+    enabled = false
+    if activeRestore then
+        pcall(activeRestore)
+        activeRestore = nil
+    end
     for i = 1, #conns do
         pcall(function() conns[i]:Disconnect() end)
     end
+    if screen then
+        pcall(function() screen:Destroy() end)
+        screen = nil
+    end
+    if sharedEnv.__asylumFlingerStop == stop then
+        sharedEnv.__asylumFlingerStop = nil
+    end
 end
-shared.__asylumFlingerStop = stop
+sharedEnv.__asylumFlingerStop = stop
+sharedEnv.__asylumFlingerDebug = {
+    version = 3,
+    placeOk = placeOk,
+    lastSeen = 0,
+    lastCount = 0,
+    weldOk = false,
+    enabled = false,
+}
 
-local MODES = { "npc", "players", "all" }
+local MODES = { "players", "all", "npc" }
 local PROFILES = {
     stealth = {
         label = "STEALTH",
-        gapMin = 0.19,
-        gapMax = 0.31,
-        firstMin = 0.24,
-        firstMax = 0.40,
-        perPulse = 4,
-        cooldown = 0.85,
-        powerScale = 0.92,
+        gapMin = 0.28,
+        gapMax = 0.46,
+        firstMin = 0.20,
+        firstMax = 0.36,
+        perPulse = 2,
+        cooldown = 1.25,
+        duration = 0.20,
+        powerScale = 1.0,
         powerJitter = 0.10,
-        angleJitter = 0.24,
-        lift = 0.90,
-        spin = 7,
-        ownRetry = 3.0,
+        angleJitter = 0.22,
+        lift = 0.85,
+        spin = 6,
+        offset = 0.4,
     },
     turbo = {
         label = "TURBO",
-        gapMin = 0.065,
-        gapMax = 0.095,
-        firstMin = 0.06,
-        firstMax = 0.10,
-        perPulse = 24,
-        cooldown = 0.18,
+        gapMin = 0.05,
+        gapMax = 0.09,
+        firstMin = 0.04,
+        firstMax = 0.08,
+        perPulse = 14,
+        cooldown = 0.22,
+        duration = 0.12,
         powerScale = 1.0,
-        powerJitter = 0.05,
+        powerJitter = 0.06,
         angleJitter = 0.12,
         lift = 0.95,
-        spin = 20,
-        ownRetry = 1.0,
+        spin = 18,
+        offset = 0.4,
     },
 }
 
 local modeIndex = 1
 local profileName = "stealth"
-local enabled = false
 local radius = 20
 local power = 450
 local nextPulse = 0
 local lastCount = 0
+local lastSeen = 0
+local busy = false
 
 local tracked = {}
 local lastHit = {}
-local ownerAt = {}
-local owned = {}
 local tracking = false
 
-local screen, panel
+local panel
 local toggleBtn, modeBtn, profileBtn, statusLbl, radiusBox, powerBox
 
 local function addModel(model)
@@ -96,11 +128,9 @@ local function forgetModel(model)
     if model == nil then return end
     tracked[model] = nil
     lastHit[model] = nil
-    ownerAt[model] = nil
-    owned[model] = nil
 end
 
--- No workspace scan and no workspace connections until first arm.
+-- No workspace scan and no workspace connections until an NPC-inclusive mode is armed.
 local function ensureTracker()
     if tracking then return end
     tracking = true
@@ -125,69 +155,105 @@ local function ensureTracker()
     end))
 end
 
+-- Only dead/missing characters block arming. PlatformStand/ragdoll is common in
+-- Asylum Life (knockdowns, beds, restraints) and the root can still be driven.
 local function getOrigin()
     local char = LP.Character
     if not char then return nil end
     local hum = char:FindFirstChildOfClass("Humanoid")
-    if hum and (hum.Health <= 0 or hum.PlatformStand) then return nil end
-    local root = char:FindFirstChild("HumanoidRootPart") or char:FindFirstChild("Head")
-    return root and root.Position or nil
+    if not hum or hum.Health <= 0 then return nil end
+    local root = char:FindFirstChild("HumanoidRootPart")
+    if not root or root.Anchored then return nil end
+    return root.Position
 end
 
-local function ensureOwnership(model, root, now, prof)
-    if owned[model] then return end
-    local t = ownerAt[model]
-    if t and now - t < prof.ownRetry then return end
-    ownerAt[model] = now
-    local ok, can = pcall(function()
-        return root:CanSetNetworkOwnership()
+local function restoreRoot(myRoot, myHum, savedCF, savedCollide, useWeld)
+    if not myRoot or not myRoot.Parent then return end
+    if useWeld and InstanceHandle and sethiddenproperty then
+        pcall(sethiddenproperty, myRoot, "PhysicsRepRootRef", InstanceHandle.new(myRoot))
+    end
+    pcall(function()
+        myRoot.AssemblyLinearVelocity = Vector3.zero
+        myRoot.AssemblyAngularVelocity = Vector3.zero
+        myRoot.CFrame = savedCF
+        myRoot.CanCollide = savedCollide
     end)
-    if ok and can then
-        local claimed = pcall(function()
-            root:SetNetworkOwner(LP)
-        end)
-        if claimed then owned[model] = true end
+    if myHum and myHum.Parent and not myHum.PlatformStand then
+        local st = myHum:GetState()
+        if st == Enum.HumanoidStateType.FallingDown
+        or st == Enum.HumanoidStateType.Ragdoll
+        or st == Enum.HumanoidStateType.Physics then
+            pcall(function() myHum:ChangeState(Enum.HumanoidStateType.GettingUp) end)
+        end
     end
 end
 
-local function flingRoot(root, origin, prof)
-    local pos = root.Position
-    local dx = pos.X - origin.X
-    local dz = pos.Z - origin.Z
-    local planar = math.sqrt(dx * dx + dz * dz)
-    if planar < 0.05 then
-        local a = math.random() * math.pi * 2
-        dx, dz, planar = math.cos(a), math.sin(a), 1
-    end
-    dx /= planar
-    dz /= planar
+-- One short pulse against one target. Own root is welded (hidden
+-- PhysicsRepRootRef) to the target root, placed on it, given a jittered launch
+-- velocity, then restored. No instances are created inside the character.
+local function doPulse(entry, prof)
+    local char = LP.Character
+    if not char then return false end
+    local myRoot = char:FindFirstChild("HumanoidRootPart")
+    local myHum = char:FindFirstChildOfClass("Humanoid")
+    local tRoot = entry.root
+    if not myRoot or not myHum or myHum.Health <= 0 or myRoot.Anchored then return false end
+    if not tRoot or not tRoot.Parent then return false end
 
-    local turn = (math.random() - 0.5) * 2 * prof.angleJitter
-    local c, s = math.cos(turn), math.sin(turn)
-    local ux = dx * c - dz * s
-    local uz = dx * s + dz * c
+    local savedCF = myRoot.CFrame
+    local savedCollide = myRoot.CanCollide
 
     local p = power * prof.powerScale * (1 + (math.random() - 0.5) * 2 * prof.powerJitter)
-    local v = Vector3.new(ux * p, p * prof.lift, uz * p)
+    local vel = Vector3.new(entry.vx * p, p * prof.lift, entry.vz * p)
     local spin = prof.spin
-    local av = Vector3.new(
+    local ang = Vector3.new(
         (math.random() - 0.5) * spin,
         (math.random() - 0.5) * spin,
         (math.random() - 0.5) * spin
     )
 
-    local ok = pcall(function()
-        root.AssemblyLinearVelocity = v
-    end)
-    if ok then
-        pcall(function()
-            root.AssemblyAngularVelocity = av
-        end)
+    local useWeld = false
+    if InstanceHandle and sethiddenproperty and type(InstanceHandle.new) == "function" then
+        local ok, res = pcall(sethiddenproperty, myRoot, "PhysicsRepRootRef", InstanceHandle.new(tRoot))
+        useWeld = ok and res == true
     end
-    return ok
+
+    local restored = false
+    local function restore()
+        if restored then return end
+        restored = true
+        restoreRoot(myRoot, myHum, savedCF, savedCollide, useWeld)
+        if activeRestore == restore then activeRestore = nil end
+    end
+    activeRestore = restore
+
+    pcall(function() myRoot.CanCollide = true end)
+
+    local t0 = os.clock()
+    local ran = true
+    while os.clock() - t0 < prof.duration do
+        if not live or not enabled
+        or not myRoot.Parent or not myHum.Parent or myHum.Health <= 0
+        or not tRoot.Parent then
+            ran = false
+            break
+        end
+        local pos = tRoot.Position
+        pcall(function()
+            myRoot.CFrame = CFrame.new(pos + Vector3.new(0, prof.offset, 0))
+            myRoot.AssemblyLinearVelocity = vel
+            myRoot.AssemblyAngularVelocity = ang
+        end)
+        if useWeld then
+            pcall(sethiddenproperty, myRoot, "PhysicsRepRootRef", InstanceHandle.new(tRoot))
+        end
+        RunService.Heartbeat:Wait()
+    end
+    restore()
+    return ran, useWeld
 end
 
-local function collectCandidates(origin, prof, now, playerChars, radiusSq)
+local function collectCandidates(origin, prof, now, radiusSq, includePlayers, includeNpcs)
     local list = {}
 
     local function consider(model)
@@ -196,25 +262,44 @@ local function collectCandidates(origin, prof, now, playerChars, radiusSq)
         if last and now - last < prof.cooldown then return end
         local hum = model:FindFirstChildOfClass("Humanoid")
         if not hum or hum.Health <= 0 then return end
+        if hum.Sit or hum.SeatPart then return end
         local root = model:FindFirstChild("HumanoidRootPart")
         if not root or root.Anchored then return end
         local delta = root.Position - origin
         local d2 = delta.X * delta.X + delta.Y * delta.Y + delta.Z * delta.Z
         if d2 > radiusSq then return end
-        list[#list + 1] = { model = model, root = root, d2 = d2 }
+
+        local dx, dz = delta.X, delta.Z
+        local planar = math.sqrt(dx * dx + dz * dz)
+        if planar < 0.05 then
+            local a = math.random() * math.pi * 2
+            dx, dz, planar = math.cos(a), math.sin(a), 1
+        end
+        dx /= planar
+        dz /= planar
+        local turn = (math.random() - 0.5) * 2 * prof.angleJitter
+        local c, s = math.cos(turn), math.sin(turn)
+        list[#list + 1] = {
+            model = model,
+            root = root,
+            d2 = d2,
+            vx = dx * c - dz * s,
+            vz = dx * s + dz * c,
+        }
     end
 
-    local mode = MODES[modeIndex]
-    if mode == "npc" or mode == "all" then
-        for model in pairs(tracked) do
-            if model.Parent and not playerChars[model] then
-                consider(model)
+    if includePlayers then
+        for _, plr in ipairs(Players:GetPlayers()) do
+            if plr ~= LP and plr.Character then
+                consider(plr.Character)
             end
         end
     end
-    if mode == "players" or mode == "all" then
-        for char in pairs(playerChars) do
-            consider(char)
+    if includeNpcs then
+        for model in pairs(tracked) do
+            if model.Parent then
+                consider(model)
+            end
         end
     end
 
@@ -222,41 +307,6 @@ local function collectCandidates(origin, prof, now, playerChars, radiusSq)
         return a.d2 < b.d2
     end)
     return list
-end
-
-local function pulseNow()
-    local origin = getOrigin()
-    if not origin then return 0 end
-    local prof = PROFILES[profileName]
-    if not prof then return 0 end
-
-    local now = os.clock()
-    local playerChars = {}
-    for _, plr in ipairs(Players:GetPlayers()) do
-        if plr ~= LP then
-            local char = plr.Character
-            if char then playerChars[char] = true end
-        end
-    end
-
-    local list = collectCandidates(origin, prof, now, playerChars, radius * radius)
-    local limit = math.min(#list, prof.perPulse)
-    local count = 0
-    for i = 1, limit do
-        local entry = list[i]
-        local model = entry.model
-        local root = entry.root
-        lastHit[model] = now
-        ensureOwnership(model, root, now, prof)
-        if flingRoot(root, origin, prof) then
-            count += 1
-        end
-    end
-    return count
-end
-
-local function scheduleArm(prof)
-    nextPulse = os.clock() + prof.firstMin + math.random() * (prof.firstMax - prof.firstMin)
 end
 
 local function setText(inst, value)
@@ -283,14 +333,59 @@ local function paint()
     end
     if statusLbl then
         local head
-        if enabled then
-            head = "armed " .. tostring(lastCount)
+        if not placeOk then
+            head = "asylum only"
+        elseif enabled then
+            if lastSeen == 0 then
+                head = "no targets"
+            else
+                head = "hit " .. tostring(lastCount) .. "/" .. tostring(lastSeen)
+            end
         elseif lastCount < 0 then
             head = "downed"
         else
             head = "standby"
         end
         setText(statusLbl, head .. "  r" .. radius .. "  p" .. power)
+    end
+    local dbg = sharedEnv.__asylumFlingerDebug
+    if type(dbg) == "table" then
+        dbg.enabled = enabled
+        dbg.lastSeen = lastSeen
+        dbg.lastCount = lastCount
+    end
+end
+
+local function scheduleArm(prof)
+    nextPulse = os.clock() + prof.firstMin + math.random() * (prof.firstMax - prof.firstMin)
+end
+
+local function runBatch(list, prof)
+    local limit = math.min(#list, prof.perPulse)
+    local hits = 0
+    for i = 1, limit do
+        if not live or not enabled then break end
+        local entry = list[i]
+        if entry.root.Parent then
+            lastHit[entry.model] = os.clock()
+            local okRun, weldOk = doPulse(entry, prof)
+            if okRun then
+                hits += 1
+                local dbg = sharedEnv.__asylumFlingerDebug
+                if type(dbg) == "table" then dbg.weldOk = weldOk and true or false end
+            end
+            lastCount = hits
+            paint()
+            local gap = prof.gapMin + math.random() * (prof.gapMax - prof.gapMin)
+            local w0 = os.clock()
+            while live and enabled and os.clock() - w0 < gap do
+                RunService.Heartbeat:Wait()
+            end
+        end
+    end
+    busy = false
+    if live and enabled then
+        nextPulse = os.clock() + prof.gapMin + math.random() * (prof.gapMax - prof.gapMin)
     end
 end
 
@@ -301,25 +396,46 @@ local function setEnabled(v)
         return
     end
     if want then
+        if not placeOk then
+            enabled = false
+            lastCount = -2
+            paint()
+            return
+        end
         if not getOrigin() then
             enabled = false
             lastCount = -1
             paint()
             return
         end
-        ensureTracker()
+        local mode = MODES[modeIndex]
+        if mode == "all" or mode == "npc" then ensureTracker() end
         enabled = true
         lastCount = 0
+        lastSeen = 0
         scheduleArm(PROFILES[profileName])
     else
         enabled = false
+        if activeRestore then
+            pcall(activeRestore)
+            activeRestore = nil
+        end
         lastCount = 0
+        lastSeen = 0
+        busy = false
     end
     paint()
 end
 
 local function cycleMode()
     modeIndex = (modeIndex % #MODES) + 1
+    if enabled then
+        local mode = MODES[modeIndex]
+        if mode == "all" or mode == "npc" then ensureTracker() end
+        lastSeen = 0
+        lastCount = 0
+        scheduleArm(PROFILES[profileName])
+    end
     paint()
 end
 
@@ -342,14 +458,37 @@ local function setPower(n)
 end
 
 track(RunService.Heartbeat:Connect(function()
-    if not live or not enabled then return end
+    if not live or not enabled or busy then return end
     local now = os.clock()
     if now < nextPulse then return end
+    local origin = getOrigin()
+    if not origin then
+        lastCount = -1
+        paint()
+        return
+    end
     local prof = PROFILES[profileName]
     if not prof then return end
-    local ok, n = pcall(pulseNow)
-    lastCount = ok and n or 0
-    nextPulse = os.clock() + prof.gapMin + math.random() * (prof.gapMax - prof.gapMin)
+    local mode = MODES[modeIndex]
+    local includePlayers = mode == "players" or mode == "all"
+    local includeNpcs = mode == "npc" or mode == "all"
+    local list = collectCandidates(origin, prof, now, radius * radius, includePlayers, includeNpcs)
+    lastSeen = #list
+    lastCount = 0
+    if #list == 0 then
+        nextPulse = now + prof.gapMin + math.random() * (prof.gapMax - prof.gapMin)
+        paint()
+        return
+    end
+    busy = true
+    task.spawn(function()
+        local ok, err = pcall(runBatch, list, prof)
+        if not ok then
+            busy = false
+            if activeRestore then pcall(activeRestore) end
+            nextPulse = os.clock() + prof.gapMin
+        end
+    end)
 end))
 
 local function guiParent()
@@ -458,7 +597,7 @@ pcall(function()
     mb.Font = Enum.Font.GothamBold
     mb.TextSize = 11
     mb.TextColor3 = Color3.fromRGB(80, 255, 160)
-    mb.Text = "MODE NPC"
+    mb.Text = "MODE PLAYERS"
     mb.Parent = p
     corner(mb, 6)
     modeBtn = mb
@@ -620,4 +759,4 @@ track(UIS.InputBegan:Connect(function(input, processed)
     end
 end))
 
-print("[flinger] v2 | passive | stealth | F3 arm | F4 panel")
+print("[flinger] v3 | passive | players default | stealth | F3 arm | F4 panel")
