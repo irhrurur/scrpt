@@ -1,16 +1,15 @@
--- Asylum Life flinger v5
+-- Asylum Life flinger v6
 -- Passive at load. No hooks, no chat commands, no game-state writes while off.
--- F3 toggles, F4 hides/shows the panel, F5 flings you, F6 toggles the item gate.
--- Asylum Life only: NPCs are anchored with infinite mass, so the real targets are
--- players. Fling uses a PhysicsRepRootRef weld pulse on our own root, holds the
--- pulse until the target actually carries launch velocity, then restores our
--- root and retries with escalating power if the target did not move.
--- LEGIT GATE: while the gate is on, a held melee item (Glass Knife, knife, shiv,
--- blade, cleaver, etc.) is required for player flings and self flings.
+-- F3 arm/disarm, F4 hide/show panel, F5 self fling, F6 item gate.
+-- FLING tab: weld-pulse primitive with post-release velocity verification and
+-- escalating retries; item gate requires a held melee tool (Glass Knife etc.).
+-- EMOTE tab: FE emotes played on your own character's Animator, which Roblox
+-- replicates to every other player in the server.
 
 local Players = game:GetService("Players")
 local UIS = game:GetService("UserInputService")
 local RunService = game:GetService("RunService")
+local TweenService = game:GetService("TweenService")
 local LP = Players.LocalPlayer
 
 local ASYLUM_PLACE = 132352755769957
@@ -31,6 +30,7 @@ local enabled = false
 local conns = {}
 local screen = nil
 local activeRestore = nil
+local stopEmoteRef = nil
 
 local function track(conn)
     conns[#conns + 1] = conn
@@ -45,6 +45,10 @@ local function stop()
         pcall(activeRestore)
         activeRestore = nil
     end
+    if stopEmoteRef then
+        pcall(stopEmoteRef)
+        stopEmoteRef = nil
+    end
     for i = 1, #conns do
         pcall(function() conns[i]:Disconnect() end)
     end
@@ -58,7 +62,7 @@ local function stop()
 end
 sharedEnv.__asylumFlingerStop = stop
 sharedEnv.__asylumFlingerDebug = {
-    version = 5,
+    version = 6,
     placeOk = placeOk,
     lastSeen = 0,
     lastCount = 0,
@@ -67,10 +71,12 @@ sharedEnv.__asylumFlingerDebug = {
     lastAttempt = 0,
     selfFlings = 0,
     gateOn = true,
+    emote = nil,
     enabled = false,
 }
 
 local MODES = { "players", "self", "all", "npc" }
+local PROFILE_ORDER = { "stealth", "turbo", "rage" }
 local PROFILES = {
     stealth = {
         label = "STEALTH",
@@ -112,6 +118,26 @@ local PROFILES = {
         verifyVel = 110,
         verifyDelta = 70,
     },
+    rage = {
+        label = "RAGE",
+        gapMin = 0.02,
+        gapMax = 0.05,
+        firstMin = 0.02,
+        firstMax = 0.05,
+        perPulse = 40,
+        cooldown = 0.15,
+        duration = 0.08,
+        maxDuration = 0.25,
+        powerScale = 1.4,
+        powerJitter = 0.10,
+        angleJitter = 0.10,
+        lift = 1.15,
+        spin = 28,
+        offset = 0.5,
+        retries = 8,
+        verifyVel = 110,
+        verifyDelta = 60,
+    },
 }
 
 -- Held melee items that satisfy the legit gate. Name match is case-insensitive.
@@ -121,6 +147,23 @@ local GATE_PATTERNS = {
     "crowbar", "sledge", "hammer", "wrench", "chainsaw", "glass shard",
 }
 local gateOn = true
+
+-- Roblox official R15 emote animations (verified public Roblox assets, AssetType 24, Creator Roblox).
+local EMOTES = {
+    { name = "Wave", id = 507770239, loop = false },
+    { name = "Point", id = 507770453, loop = false },
+    { name = "Cheer", id = 507770677, loop = false },
+    { name = "Laugh", id = 507770818, loop = false },
+    { name = "Dance 1", id = 507771019, loop = true },
+    { name = "Dance 1B", id = 507771955, loop = true },
+    { name = "Dance 1C", id = 507772104, loop = true },
+    { name = "Dance 2", id = 507776043, loop = true },
+    { name = "Dance 2B", id = 507776720, loop = true },
+    { name = "Dance 2C", id = 507776879, loop = true },
+    { name = "Dance 3", id = 507777268, loop = true },
+    { name = "Dance 3B", id = 507777451, loop = true },
+    { name = "Walk", id = 507777826, loop = true },
+}
 
 local modeIndex = 1
 local profileName = "stealth"
@@ -135,8 +178,15 @@ local tracked = {}
 local lastHit = {}
 local tracking = false
 
-local panel
-local toggleBtn, modeBtn, profileBtn, gateBtn, selfBtn, statusLbl, radiusBox, powerBox
+-- Forward-declared UI/notification helpers (assigned after the GUI is built).
+local refreshStatus, refreshEmoteUI, refreshFlingUI
+local flashMsg, flashCol, flashUntil = nil, nil, 0
+local function flash(msg, col, dur)
+    flashMsg = msg
+    flashCol = col
+    flashUntil = os.clock() + (dur or 1.1)
+    if refreshStatus then refreshStatus() end
+end
 
 local function findGateTool()
     local char = LP.Character
@@ -323,7 +373,6 @@ local function doPulse(entry, prof, attempt)
         local elapsed = os.clock() - t0
         if elapsed >= maxDur then break end
         if elapsed >= minDur then
-            -- Keep the pulse going only while the target still needs drive.
             local cur = 0
             pcall(function() cur = tRoot.AssemblyLinearVelocity.Magnitude end)
             if cur >= need then break end
@@ -458,71 +507,6 @@ local function collectCandidates(origin, prof, now, radiusSq, includePlayers, in
     return list
 end
 
-local function setText(inst, value)
-    if inst and inst.Text ~= value then inst.Text = value end
-end
-
-local function paint()
-    local prof = PROFILES[profileName]
-    if not prof then return end
-    if toggleBtn then
-        setText(toggleBtn, enabled and "FLING ON" or "FLING OFF")
-        local col = enabled and Color3.fromRGB(255, 92, 122) or Color3.fromRGB(190, 195, 205)
-        if toggleBtn.TextColor3 ~= col then toggleBtn.TextColor3 = col end
-    end
-    if modeBtn then
-        setText(modeBtn, "MODE " .. string.upper(MODES[modeIndex]))
-    end
-    if profileBtn then
-        setText(profileBtn, prof.label)
-        local col = profileName == "stealth"
-            and Color3.fromRGB(110, 200, 255)
-            or Color3.fromRGB(255, 184, 90)
-        if profileBtn.TextColor3 ~= col then profileBtn.TextColor3 = col end
-    end
-    if gateBtn then
-        setText(gateBtn, gateOn and "ITEM GATE ON" or "ITEM GATE OFF")
-        local col = gateOn
-            and Color3.fromRGB(255, 210, 120)
-            or Color3.fromRGB(140, 148, 160)
-        if gateBtn.TextColor3 ~= col then gateBtn.TextColor3 = col end
-    end
-    if statusLbl then
-        local head
-        if not placeOk then
-            head = "asylum only"
-        elseif enabled then
-            if lastCount == -3 then
-                head = "need item"
-            elseif lastSeen == 0 then
-                head = "no targets"
-            else
-                head = "hit " .. tostring(lastCount) .. "/" .. tostring(lastSeen)
-            end
-        elseif lastCount == -3 then
-            head = "need item"
-        elseif lastCount < 0 then
-            head = "downed"
-        else
-            head = "standby"
-        end
-        setText(statusLbl, head .. "  r" .. radius .. "  p" .. power)
-    end
-    local dbg = sharedEnv.__asylumFlingerDebug
-    if type(dbg) == "table" then
-        dbg.enabled = enabled
-        dbg.lastSeen = lastSeen
-        dbg.lastCount = lastCount
-        dbg.gateOn = gateOn
-    end
-end
-
-local function cycleGate()
-    gateOn = not gateOn
-    if enabled then nextPulse = os.clock() + 0.1 end
-    paint()
-end
-
 local function scheduleArm(prof)
     nextPulse = os.clock() + prof.firstMin + math.random() * (prof.firstMax - prof.firstMin)
 end
@@ -550,7 +534,6 @@ local function runBatch(list, prof)
                     break
                 end
                 if not okRun then break end
-                -- Small breather between escalation attempts.
                 local w = os.clock()
                 while live and enabled and os.clock() - w < 0.04 do
                     RunService.Heartbeat:Wait()
@@ -558,7 +541,7 @@ local function runBatch(list, prof)
             end
             if flung then hits += 1 end
             lastCount = hits
-            paint()
+            if refreshStatus then refreshStatus() end
             local gap = prof.gapMin + math.random() * (prof.gapMax - prof.gapMin)
             local w0 = os.clock()
             while live and enabled and os.clock() - w0 < gap do
@@ -593,7 +576,7 @@ local function runSelfBatch(prof)
     end
     lastSeen = 1
     lastCount = ok and 1 or 0
-    paint()
+    if refreshStatus then refreshStatus() end
     busy = false
     if live and enabled then
         nextPulse = os.clock() + prof.gapMin + math.random() * (prof.gapMax - prof.gapMin)
@@ -606,17 +589,18 @@ local function selfFlingNow()
     if not live or not placeOk then return end
     if not gateCheck() then
         lastCount = -3
-        paint()
+        if refreshStatus then refreshStatus() end
         return
     end
     if os.clock() < selfCooldownUntil then return end
     if not getOrigin() then
         lastCount = -1
-        paint()
+        if refreshStatus then refreshStatus() end
         return
     end
     selfCooldownUntil = os.clock() + 0.8
     local prof = PROFILES[profileName]
+    flash("SELF FLING", COL_MAGENTA, 0.7)
     task.spawn(function()
         local ran, peak = doSelfFling(prof, 1, true)
         local dbg = sharedEnv.__asylumFlingerDebug
@@ -631,20 +615,20 @@ end
 local function setEnabled(v)
     local want = v and true or false
     if want == enabled then
-        paint()
+        if refreshStatus then refreshStatus() end
         return
     end
     if want then
         if not placeOk then
             enabled = false
             lastCount = -2
-            paint()
+            if refreshStatus then refreshStatus() end
             return
         end
         if not getOrigin() then
             enabled = false
             lastCount = -1
-            paint()
+            if refreshStatus then refreshStatus() end
             return
         end
         local mode = MODES[modeIndex]
@@ -653,6 +637,7 @@ local function setEnabled(v)
         lastCount = 0
         lastSeen = 0
         scheduleArm(PROFILES[profileName])
+        flash("FLING ARMED", COL_GREEN)
     else
         enabled = false
         if activeRestore then
@@ -662,8 +647,9 @@ local function setEnabled(v)
         lastCount = 0
         lastSeen = 0
         busy = false
+        flash("FLING OFF", COL_DIM)
     end
-    paint()
+    if refreshStatus then refreshStatus() end
 end
 
 local function cycleMode()
@@ -675,25 +661,39 @@ local function cycleMode()
         lastCount = 0
         scheduleArm(PROFILES[profileName])
     end
-    paint()
+    if refreshStatus then refreshStatus() end
+    flash("MODE " .. string.upper(MODES[modeIndex]), COL_CYAN)
 end
 
 local function cycleProfile()
-    profileName = profileName == "stealth" and "turbo" or "stealth"
+    local idx = 1
+    for i = 1, #PROFILE_ORDER do
+        if PROFILE_ORDER[i] == profileName then
+            idx = i
+            break
+        end
+    end
+    profileName = PROFILE_ORDER[(idx % #PROFILE_ORDER) + 1]
     if enabled then scheduleArm(PROFILES[profileName]) end
-    paint()
+    if refreshStatus then refreshStatus() end
+    flash("PROFILE " .. string.upper(profileName), COL_CYAN)
+end
+
+local function cycleGate()
+    gateOn = not gateOn
+    if enabled then nextPulse = os.clock() + 0.1 end
+    if refreshStatus then refreshStatus() end
+    flash(gateOn and "ITEM GATE ON" or "ITEM GATE OFF", gateOn and COL_AMBER or COL_DIM)
 end
 
 local function setRadius(n)
-    radius = math.clamp(math.floor(n + 0.5), 1, 200)
-    if radiusBox then radiusBox.PlaceholderText = "r " .. radius end
-    paint()
+    radius = math.clamp(math.floor(n + 0.5), 1, 300)
+    if refreshStatus then refreshStatus() end
 end
 
 local function setPower(n)
     power = math.clamp(math.floor(n + 0.5), 50, 5000)
-    if powerBox then powerBox.PlaceholderText = "p " .. power end
-    paint()
+    if refreshStatus then refreshStatus() end
 end
 
 track(RunService.Heartbeat:Connect(function()
@@ -703,14 +703,14 @@ track(RunService.Heartbeat:Connect(function()
     if not gateCheck() then
         lastSeen = 0
         lastCount = -3
-        paint()
+        if refreshStatus then refreshStatus() end
         nextPulse = now + 0.3
         return
     end
     local origin = getOrigin()
     if not origin then
         lastCount = -1
-        paint()
+        if refreshStatus then refreshStatus() end
         return
     end
     local prof = PROFILES[profileName]
@@ -734,12 +734,12 @@ track(RunService.Heartbeat:Connect(function()
     lastCount = 0
     if #list == 0 then
         nextPulse = now + prof.gapMin + math.random() * (prof.gapMax - prof.gapMin)
-        paint()
+        if refreshStatus then refreshStatus() end
         return
     end
     busy = true
     task.spawn(function()
-        local ok, err = pcall(runBatch, list, prof)
+        local ok = pcall(runBatch, list, prof)
         if not ok then
             busy = false
             if activeRestore then pcall(activeRestore) end
@@ -747,6 +747,117 @@ track(RunService.Heartbeat:Connect(function()
         end
     end)
 end))
+
+-- ============================ EMOTE SYSTEM ============================
+
+local emoteState = { track = nil, anim = nil, name = nil, looped = false }
+local emoteLoop = false
+
+local function stopEmote()
+    if emoteState.track then
+        pcall(function() emoteState.track:Stop(0.12) end)
+    end
+    if emoteState.anim then
+        pcall(function() emoteState.anim:Destroy() end)
+    end
+    emoteState.track = nil
+    emoteState.anim = nil
+    emoteState.name = nil
+    emoteState.looped = false
+    local dbg = sharedEnv.__asylumFlingerDebug
+    if type(dbg) == "table" then dbg.emote = nil end
+    if refreshEmoteUI then pcall(refreshEmoteUI) end
+end
+stopEmoteRef = stopEmote
+
+local function playEmote(entry)
+    if not entry then return end
+    local char = LP.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    if not hum or hum.Health <= 0 then
+        flash("NO CHARACTER", COL_AMBER)
+        return
+    end
+    local animator = hum:FindFirstChildOfClass("Animator")
+    if not animator then
+        local ok, a = pcall(function() return hum:FindFirstChildWhichIsA("Animator", true) end)
+        if ok and a then animator = a end
+    end
+    if not animator then
+        local ok, a = pcall(function()
+            local made = Instance.new("Animator")
+            made.Parent = hum
+            return made
+        end)
+        if ok then animator = a end
+    end
+    if not animator then
+        flash("NO ANIMATOR", COL_AMBER)
+        return
+    end
+
+    stopEmote()
+    local anim = Instance.new("Animation")
+    anim.AnimationId = "rbxassetid://" .. tostring(entry.id)
+    local ok, tr = pcall(function() return animator:LoadAnimation(anim) end)
+    if not ok or not tr then
+        anim:Destroy()
+        flash("EMOTE FAILED", COL_RED)
+        return
+    end
+    local looped = (entry.loop or emoteLoop) and true or false
+    pcall(function()
+        tr.Priority = Enum.AnimationPriority.Action4
+        tr.Looped = looped
+        tr:Play(0.12)
+    end)
+    emoteState.track = tr
+    emoteState.anim = anim
+    emoteState.name = entry.name
+    emoteState.looped = looped
+    local dbg = sharedEnv.__asylumFlingerDebug
+    if type(dbg) == "table" then dbg.emote = entry.name end
+    flash("EMOTE " .. string.upper(entry.name), COL_MAGENTA, 0.9)
+    if refreshEmoteUI then refreshEmoteUI() end
+end
+
+local function toggleLoop()
+    emoteLoop = not emoteLoop
+    if emoteState.track then
+        local entry
+        for i = 1, #EMOTES do
+            if EMOTES[i].name == emoteState.name then
+                entry = EMOTES[i]
+                break
+            end
+        end
+        local looped = (emoteLoop or (entry and entry.loop)) and true or false
+        emoteState.looped = looped
+        pcall(function() emoteState.track.Looped = looped end)
+    end
+    if refreshEmoteUI then refreshEmoteUI() end
+    flash("LOOP " .. (emoteLoop and "ON" or "OFF"), COL_CYAN)
+end
+
+-- ============================== GUI ==============================
+
+local COL_BG = Color3.fromRGB(13, 15, 22)
+local COL_CARD = Color3.fromRGB(22, 26, 36)
+local COL_BTN = Color3.fromRGB(26, 30, 42)
+local COL_BTN_HOVER = Color3.fromRGB(36, 42, 58)
+local COL_STROKE = Color3.fromRGB(44, 52, 72)
+local COL_TEXT = Color3.fromRGB(230, 235, 245)
+local COL_DIM = Color3.fromRGB(140, 148, 165)
+local COL_CYAN = Color3.fromRGB(0, 220, 255)
+local COL_MAGENTA = Color3.fromRGB(255, 80, 180)
+local COL_AMBER = Color3.fromRGB(255, 196, 87)
+local COL_GREEN = Color3.fromRGB(80, 255, 160)
+local COL_RED = Color3.fromRGB(255, 88, 112)
+local PROFILE_COLORS = {
+    stealth = COL_CYAN,
+    turbo = COL_AMBER,
+    rage = COL_RED,
+}
 
 local function guiParent()
     if type(gethui) == "function" then
@@ -758,12 +869,6 @@ local function guiParent()
     end)
     if ok and cg then return cg end
     return LP:FindFirstChild("PlayerGui")
-end
-
-local function corner(inst, r)
-    local c = Instance.new("UICorner")
-    c.CornerRadius = UDim.new(0, r)
-    c.Parent = inst
 end
 
 local function dropOldGui()
@@ -792,6 +897,200 @@ local function dropOldGui()
     end
 end
 
+local function mk(class, props, parent)
+    local inst = Instance.new(class)
+    for k, v in pairs(props) do
+        inst[k] = v
+    end
+    if parent then inst.Parent = parent end
+    return inst
+end
+
+local function corner(inst, r)
+    return mk("UICorner", { CornerRadius = UDim.new(0, r) }, inst)
+end
+
+local function stroke(inst, col, thick)
+    return mk("UIStroke", {
+        Color = col or COL_STROKE,
+        Thickness = thick or 1,
+        ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
+    }, inst)
+end
+
+local function setStroke(btn, col)
+    if not btn then return end
+    local s = btn:FindFirstChildOfClass("UIStroke")
+    if s and s.Color ~= col then s.Color = col end
+end
+
+local function makeButton(parent, name, text, x, y, w, h, accent, textSize)
+    local b = mk("TextButton", {
+        Name = name,
+        Text = text,
+        Active = true,
+        Selectable = false,
+        AutoButtonColor = false,
+        Position = UDim2.fromOffset(x, y),
+        Size = UDim2.fromOffset(w, h),
+        BackgroundColor3 = COL_BTN,
+        BorderSizePixel = 0,
+        Font = Enum.Font.GothamBold,
+        TextSize = textSize or 12,
+        TextColor3 = accent or COL_TEXT,
+    }, parent)
+    corner(b, 8)
+    stroke(b, COL_STROKE, 1)
+    b.MouseEnter:Connect(function()
+        TweenService:Create(b, TweenInfo.new(0.12), { BackgroundColor3 = COL_BTN_HOVER }):Play()
+    end)
+    b.MouseLeave:Connect(function()
+        TweenService:Create(b, TweenInfo.new(0.12), { BackgroundColor3 = COL_BTN }):Play()
+    end)
+    return b
+end
+
+-- UI handles
+local statusPill, statusPillLbl
+local armBtn, modeBtn, profileBtn, gateBtn, selfBtn
+local radiusValLbl, powerValLbl, statusLineLbl
+local tabFling, tabEmote, pageFling, pageEmote
+local emoteButtons = {}
+local stopEmoteBtn, loopBtn, emoteNowLbl
+local activeTab = "fling"
+
+local function setPill(text, col)
+    if not statusPill or not statusPillLbl then return end
+    if statusPillLbl.Text ~= text then statusPillLbl.Text = text end
+    if statusPillLbl.TextColor3 ~= col then statusPillLbl.TextColor3 = col end
+    local bg = col
+    if statusPill.BackgroundColor3 ~= bg then statusPill.BackgroundColor3 = bg end
+    if statusPill.BackgroundTransparency ~= 0.84 then statusPill.BackgroundTransparency = 0.84 end
+    setStroke(statusPill, col)
+end
+
+local function computeState()
+    if not placeOk then
+        return "ASYLUM ONLY", COL_RED
+    end
+    if enabled then
+        if lastCount == -3 then return "NEED ITEM", COL_AMBER end
+        if MODES[modeIndex] == "self" then
+            if lastCount == 1 then return "LAUNCHING", COL_MAGENTA end
+            return "SELF MODE", COL_MAGENTA
+        end
+        if lastSeen == 0 then return "SCANNING", COL_CYAN end
+        if lastCount > 0 then
+            return "HIT " .. tostring(lastCount) .. "/" .. tostring(lastSeen), COL_GREEN
+        end
+        return "TRYING 0/" .. tostring(lastSeen), COL_AMBER
+    end
+    if lastCount == -3 then return "NEED ITEM", COL_AMBER end
+    if lastCount == -1 then return "DOWNED", COL_AMBER end
+    return "STANDBY", COL_DIM
+end
+
+local function refreshTabs()
+    if tabFling then
+        tabFling.TextColor3 = activeTab == "fling" and COL_CYAN or COL_DIM
+        setStroke(tabFling, activeTab == "fling" and COL_CYAN or COL_STROKE)
+    end
+    if tabEmote then
+        tabEmote.TextColor3 = activeTab == "emote" and COL_MAGENTA or COL_DIM
+        setStroke(tabEmote, activeTab == "emote" and COL_MAGENTA or COL_STROKE)
+    end
+    if pageFling then pageFling.Visible = activeTab == "fling" end
+    if pageEmote then pageEmote.Visible = activeTab == "emote" end
+end
+
+local function switchTab(t)
+    activeTab = t
+    refreshTabs()
+end
+
+refreshFlingUI = function()
+    if armBtn then
+        armBtn.Text = enabled and "FLING: ON" or "FLING: OFF"
+        local col = enabled and COL_RED or COL_TEXT
+        if armBtn.TextColor3 ~= col then armBtn.TextColor3 = col end
+        setStroke(armBtn, enabled and COL_RED or COL_STROKE)
+    end
+    if modeBtn then
+        modeBtn.Text = "MODE  " .. string.upper(MODES[modeIndex])
+    end
+    if profileBtn then
+        local prof = PROFILES[profileName]
+        profileBtn.Text = prof and prof.label or "STEALTH"
+        local col = PROFILE_COLORS[profileName] or COL_CYAN
+        if profileBtn.TextColor3 ~= col then profileBtn.TextColor3 = col end
+        setStroke(profileBtn, col)
+    end
+    if gateBtn then
+        gateBtn.Text = gateOn and "GATE  ON" or "GATE  OFF"
+        local col = gateOn and COL_AMBER or COL_DIM
+        if gateBtn.TextColor3 ~= col then gateBtn.TextColor3 = col end
+        setStroke(gateBtn, gateOn and COL_AMBER or COL_STROKE)
+    end
+    if radiusValLbl then radiusValLbl.Text = tostring(radius) end
+    if powerValLbl then powerValLbl.Text = tostring(power) end
+    if statusLineLbl then
+        local v = 0
+        local dbg = sharedEnv.__asylumFlingerDebug
+        if type(dbg) == "table" then v = dbg.lastVel or 0 end
+        statusLineLbl.Text = string.format("v6  r%d  p%d  vel %.0f", radius, power, v)
+    end
+end
+
+refreshEmoteUI = function()
+    for i = 1, #emoteButtons do
+        local item = emoteButtons[i]
+        local active = emoteState.name == item.entry.name
+        local col = active and COL_MAGENTA or COL_TEXT
+        if item.btn.TextColor3 ~= col then item.btn.TextColor3 = col end
+        setStroke(item.btn, active and COL_MAGENTA or COL_STROKE)
+    end
+    if stopEmoteBtn then
+        stopEmoteBtn.Text = "STOP EMOTE"
+    end
+    if loopBtn then
+        loopBtn.Text = emoteLoop and "LOOP  ON" or "LOOP  OFF"
+        local col = emoteLoop and COL_AMBER or COL_DIM
+        if loopBtn.TextColor3 ~= col then loopBtn.TextColor3 = col end
+        setStroke(loopBtn, emoteLoop and COL_AMBER or COL_STROKE)
+    end
+    if emoteNowLbl then
+        local nowTxt = emoteState.name and ("now: " .. emoteState.name) or "now: none"
+        local hum = LP.Character and LP.Character:FindFirstChildOfClass("Humanoid")
+        local rigTxt = ""
+        if hum then
+            if hum.RigType == Enum.HumanoidRigType.R6 then
+                rigTxt = "  ·  R6 rig (R15 emotes may fail)"
+            else
+                rigTxt = "  ·  R15 rig"
+            end
+        end
+        emoteNowLbl.Text = nowTxt .. rigTxt
+    end
+end
+
+refreshStatus = function()
+    local now = os.clock()
+    if flashMsg and now < flashUntil then
+        setPill(flashMsg, flashCol or COL_CYAN)
+    else
+        local text, col = computeState()
+        setPill(text, col)
+    end
+    refreshFlingUI()
+    local dbg = sharedEnv.__asylumFlingerDebug
+    if type(dbg) == "table" then
+        dbg.enabled = enabled
+        dbg.lastSeen = lastSeen
+        dbg.lastCount = lastCount
+        dbg.gateOn = gateOn
+    end
+end
+
 pcall(function()
     dropOldGui()
 
@@ -815,248 +1114,310 @@ pcall(function()
     local p = Instance.new("Frame")
     p.Name = "FlingPanel"
     p.AnchorPoint = Vector2.new(0, 0.5)
-    p.Position = UDim2.new(0, 14, 0.5, 140)
-    p.Size = UDim2.fromOffset(164, 204)
-    p.BackgroundColor3 = Color3.fromRGB(15, 17, 22)
-    p.BackgroundTransparency = 0.06
+    p.Position = UDim2.new(0, 18, 0.5, 80)
+    p.Size = UDim2.fromOffset(400, 388)
+    p.BackgroundTransparency = 1
     p.BorderSizePixel = 0
     p.Active = true
     p.Parent = gui
-    corner(p, 10)
-    panel = p
 
-    local tb = Instance.new("TextButton")
-    tb.Name = "Fling"
-    tb.Active = true
-    tb.Selectable = false
-    tb.AutoButtonColor = false
-    tb.Position = UDim2.fromOffset(6, 6)
-    tb.Size = UDim2.new(1, -12, 0, 34)
-    tb.BackgroundColor3 = Color3.fromRGB(26, 29, 36)
-    tb.BorderSizePixel = 0
-    tb.Font = Enum.Font.GothamBold
-    tb.TextSize = 15
-    tb.TextColor3 = Color3.fromRGB(190, 195, 205)
-    tb.Text = "FLING OFF"
-    tb.Parent = p
-    corner(tb, 7)
-    toggleBtn = tb
+    local backdrop = mk("Frame", {
+        Name = "Backdrop",
+        Position = UDim2.fromOffset(0, 0),
+        Size = UDim2.new(1, 0, 1, 0),
+        BackgroundColor3 = COL_BG,
+        BorderSizePixel = 0,
+        Active = false,
+    }, p)
+    corner(backdrop, 14)
+    stroke(backdrop, COL_STROKE, 1)
+    mk("UIGradient", {
+        Rotation = 90,
+        Color = ColorSequence.new(Color3.fromRGB(20, 24, 36), Color3.fromRGB(9, 11, 17)),
+    }, backdrop)
 
-    local mb = Instance.new("TextButton")
-    mb.Name = "Mode"
-    mb.Active = true
-    mb.Selectable = false
-    mb.AutoButtonColor = false
-    mb.Position = UDim2.fromOffset(6, 44)
-    mb.Size = UDim2.new(1, -12, 0, 22)
-    mb.BackgroundColor3 = Color3.fromRGB(26, 29, 36)
-    mb.BorderSizePixel = 0
-    mb.Font = Enum.Font.GothamBold
-    mb.TextSize = 11
-    mb.TextColor3 = Color3.fromRGB(80, 255, 160)
-    mb.Text = "MODE PLAYERS"
-    mb.Parent = p
-    corner(mb, 6)
-    modeBtn = mb
+    -- Header (drag handle)
+    local header = mk("Frame", {
+        Name = "Header",
+        BackgroundTransparency = 1,
+        Position = UDim2.fromOffset(0, 0),
+        Size = UDim2.new(1, 0, 0, 52),
+        Active = true,
+    }, p)
 
-    local pb = Instance.new("TextButton")
-    pb.Name = "Profile"
-    pb.Active = true
-    pb.Selectable = false
-    pb.AutoButtonColor = false
-    pb.Position = UDim2.fromOffset(6, 70)
-    pb.Size = UDim2.new(1, -12, 0, 22)
-    pb.BackgroundColor3 = Color3.fromRGB(26, 29, 36)
-    pb.BorderSizePixel = 0
-    pb.Font = Enum.Font.GothamBold
-    pb.TextSize = 11
-    pb.TextColor3 = Color3.fromRGB(110, 200, 255)
-    pb.Text = "STEALTH"
-    pb.Parent = p
-    corner(pb, 6)
-    profileBtn = pb
+    mk("TextLabel", {
+        Name = "TitleA",
+        BackgroundTransparency = 1,
+        Position = UDim2.fromOffset(16, 9),
+        Size = UDim2.fromOffset(112, 22),
+        Font = Enum.Font.GothamBlack,
+        TextSize = 18,
+        TextColor3 = COL_TEXT,
+        Text = "OVERDRIVE",
+        TextXAlignment = Enum.TextXAlignment.Left,
+        TextYAlignment = Enum.TextYAlignment.Center,
+    }, header)
 
-    local gb = Instance.new("TextButton")
-    gb.Name = "Gate"
-    gb.Active = true
-    gb.Selectable = false
-    gb.AutoButtonColor = false
-    gb.Position = UDim2.fromOffset(6, 96)
-    gb.Size = UDim2.new(1, -12, 0, 22)
-    gb.BackgroundColor3 = Color3.fromRGB(26, 29, 36)
-    gb.BorderSizePixel = 0
-    gb.Font = Enum.Font.GothamBold
-    gb.TextSize = 11
-    gb.TextColor3 = Color3.fromRGB(255, 210, 120)
-    gb.Text = "ITEM GATE ON"
-    gb.Parent = p
-    corner(gb, 6)
-    gateBtn = gb
+    mk("TextLabel", {
+        Name = "TitleB",
+        BackgroundTransparency = 1,
+        Position = UDim2.fromOffset(126, 9),
+        Size = UDim2.fromOffset(100, 22),
+        Font = Enum.Font.GothamBlack,
+        TextSize = 18,
+        TextColor3 = COL_MAGENTA,
+        Text = "// FLING",
+        TextXAlignment = Enum.TextXAlignment.Left,
+        TextYAlignment = Enum.TextYAlignment.Center,
+    }, header)
 
-    local rb = Instance.new("TextBox")
-    rb.Name = "Radius"
-    rb.Active = true
-    rb.ClearTextOnFocus = true
-    rb.Position = UDim2.fromOffset(6, 122)
-    rb.Size = UDim2.fromOffset(71, 22)
-    rb.BackgroundColor3 = Color3.fromRGB(26, 29, 36)
-    rb.BorderSizePixel = 0
-    rb.Font = Enum.Font.Gotham
-    rb.TextSize = 11
-    rb.TextColor3 = Color3.fromRGB(230, 235, 245)
-    rb.PlaceholderText = "r " .. radius
-    rb.PlaceholderColor3 = Color3.fromRGB(110, 118, 130)
-    rb.Text = ""
-    rb.Parent = p
-    corner(rb, 5)
-    radiusBox = rb
+    mk("TextLabel", {
+        Name = "Subtitle",
+        BackgroundTransparency = 1,
+        Position = UDim2.fromOffset(17, 30),
+        Size = UDim2.fromOffset(240, 14),
+        Font = Enum.Font.Gotham,
+        TextSize = 10,
+        TextColor3 = COL_DIM,
+        Text = "ASYLUM LIFE  ·  v6  ·  FE EMOTES",
+        TextXAlignment = Enum.TextXAlignment.Left,
+    }, header)
 
-    local wb = Instance.new("TextBox")
-    wb.Name = "Power"
-    wb.Active = true
-    wb.ClearTextOnFocus = true
-    wb.Position = UDim2.fromOffset(85, 122)
-    wb.Size = UDim2.fromOffset(71, 22)
-    wb.BackgroundColor3 = Color3.fromRGB(26, 29, 36)
-    wb.BorderSizePixel = 0
-    wb.Font = Enum.Font.Gotham
-    wb.TextSize = 11
-    wb.TextColor3 = Color3.fromRGB(230, 235, 245)
-    wb.PlaceholderText = "p " .. power
-    wb.PlaceholderColor3 = Color3.fromRGB(110, 118, 130)
-    wb.Text = ""
-    wb.Parent = p
-    corner(wb, 5)
-    powerBox = wb
+    statusPill = mk("Frame", {
+        Name = "StatusPill",
+        Position = UDim2.fromOffset(262, 12),
+        Size = UDim2.fromOffset(122, 28),
+        BackgroundColor3 = COL_DIM,
+        BackgroundTransparency = 0.84,
+        BorderSizePixel = 0,
+    }, header)
+    corner(statusPill, 14)
+    stroke(statusPill, COL_DIM, 1)
+    statusPillLbl = mk("TextLabel", {
+        Name = "StatusText",
+        BackgroundTransparency = 1,
+        Position = UDim2.fromOffset(0, 0),
+        Size = UDim2.new(1, 0, 1, 0),
+        Font = Enum.Font.GothamBold,
+        TextSize = 11,
+        TextColor3 = COL_DIM,
+        Text = "STANDBY",
+        TextXAlignment = Enum.TextXAlignment.Center,
+        TextYAlignment = Enum.TextYAlignment.Center,
+    }, statusPill)
 
-    local sb = Instance.new("TextButton")
-    sb.Name = "SelfFling"
-    sb.Active = true
-    sb.Selectable = false
-    sb.AutoButtonColor = false
-    sb.Position = UDim2.fromOffset(6, 150)
-    sb.Size = UDim2.new(1, -12, 0, 26)
-    sb.BackgroundColor3 = Color3.fromRGB(26, 29, 36)
-    sb.BorderSizePixel = 0
-    sb.Font = Enum.Font.GothamBold
-    sb.TextSize = 11
-    sb.TextColor3 = Color3.fromRGB(255, 120, 190)
-    sb.Text = "SELF FLING  F5"
-    sb.Parent = p
-    corner(sb, 6)
-    selfBtn = sb
+    -- Accent line under the header
+    local accent = mk("Frame", {
+        Name = "Accent",
+        Position = UDim2.fromOffset(0, 52),
+        Size = UDim2.new(1, 0, 0, 2),
+        BackgroundColor3 = Color3.new(1, 1, 1),
+        BorderSizePixel = 0,
+    }, p)
+    mk("UIGradient", {
+        Rotation = 0,
+        Color = ColorSequence.new(COL_CYAN, COL_MAGENTA),
+    }, accent)
 
-    local sl = Instance.new("TextLabel")
-    sl.Name = "Status"
-    sl.BackgroundTransparency = 1
-    sl.Position = UDim2.new(0, 8, 1, -20)
-    sl.Size = UDim2.new(1, -16, 0, 12)
-    sl.Font = Enum.Font.Gotham
-    sl.TextSize = 9
-    sl.TextColor3 = Color3.fromRGB(140, 148, 160)
-    sl.Text = "standby"
-    sl.Parent = p
-    statusLbl = sl
+    -- Tabs
+    tabFling = makeButton(p, "TabFling", "FLING", 12, 62, 184, 30, COL_CYAN, 12)
+    tabEmote = makeButton(p, "TabEmote", "EMOTES", 204, 62, 184, 30, COL_DIM, 12)
+    tabFling.Activated:Connect(function() switchTab("fling") end)
+    tabEmote.Activated:Connect(function() switchTab("emote") end)
 
-    paint()
+    -- ===== FLING PAGE =====
+    pageFling = mk("Frame", {
+        Name = "FlingPage",
+        BackgroundTransparency = 1,
+        Position = UDim2.fromOffset(12, 100),
+        Size = UDim2.fromOffset(376, 278),
+    }, p)
 
-    local dragging, moved = false, false
-    local dragStart, startPos
+    armBtn = makeButton(pageFling, "Arm", "FLING: OFF", 0, 0, 376, 52, COL_TEXT, 16)
+    corner(armBtn, 10)
+    armBtn.Activated:Connect(function() setEnabled(not enabled) end)
 
-    local function dragBegin(input)
+    modeBtn = makeButton(pageFling, "Mode", "MODE  PLAYERS", 0, 60, 120, 30, COL_GREEN, 10)
+    profileBtn = makeButton(pageFling, "Profile", "STEALTH", 128, 60, 120, 30, COL_CYAN, 10)
+    gateBtn = makeButton(pageFling, "Gate", "GATE  ON", 256, 60, 120, 30, COL_AMBER, 10)
+    modeBtn.Activated:Connect(cycleMode)
+    profileBtn.Activated:Connect(cycleProfile)
+    gateBtn.Activated:Connect(cycleGate)
+
+    local function makeStepper(x, label, step, minusFn, plusFn)
+        local card = mk("Frame", {
+            Name = label .. "Card",
+            Position = UDim2.fromOffset(x, 98),
+            Size = UDim2.fromOffset(184, 48),
+            BackgroundColor3 = COL_CARD,
+            BorderSizePixel = 0,
+        }, pageFling)
+        corner(card, 8)
+        stroke(card, COL_STROKE, 1)
+        mk("TextLabel", {
+            Name = "Label",
+            BackgroundTransparency = 1,
+            Position = UDim2.fromOffset(10, 5),
+            Size = UDim2.fromOffset(164, 12),
+            Font = Enum.Font.GothamBold,
+            TextSize = 10,
+            TextColor3 = COL_DIM,
+            Text = label,
+            TextXAlignment = Enum.TextXAlignment.Left,
+        }, card)
+        local minus = makeButton(card, "Minus", "-", 8, 22, 28, 20, COL_CYAN, 14)
+        local val = mk("TextLabel", {
+            Name = "Value",
+            BackgroundTransparency = 1,
+            Position = UDim2.fromOffset(40, 22),
+            Size = UDim2.fromOffset(104, 20),
+            Font = Enum.Font.GothamBold,
+            TextSize = 13,
+            TextColor3 = COL_TEXT,
+            Text = "0",
+            TextXAlignment = Enum.TextXAlignment.Center,
+            TextYAlignment = Enum.TextYAlignment.Center,
+        }, card)
+        local plus = makeButton(card, "Plus", "+", 148, 22, 28, 20, COL_CYAN, 14)
+        minus.Activated:Connect(minusFn)
+        plus.Activated:Connect(plusFn)
+        return val
+    end
+
+    radiusValLbl = makeStepper(0, "RADIUS", 5,
+        function() setRadius(radius - 5) end,
+        function() setRadius(radius + 5) end)
+    powerValLbl = makeStepper(192, "POWER", 50,
+        function() setPower(power - 50) end,
+        function() setPower(power + 50) end)
+
+    selfBtn = makeButton(pageFling, "SelfFling", "SELF FLING  [F5]", 0, 156, 376, 38, COL_MAGENTA, 13)
+    corner(selfBtn, 10)
+    selfBtn.Activated:Connect(selfFlingNow)
+
+    statusLineLbl = mk("TextLabel", {
+        Name = "StatusLine",
+        BackgroundTransparency = 1,
+        Position = UDim2.fromOffset(4, 202),
+        Size = UDim2.fromOffset(368, 16),
+        Font = Enum.Font.Gotham,
+        TextSize = 10,
+        TextColor3 = COL_DIM,
+        Text = "v6",
+        TextXAlignment = Enum.TextXAlignment.Left,
+    }, pageFling)
+
+    -- ===== EMOTE PAGE =====
+    pageEmote = mk("Frame", {
+        Name = "EmotePage",
+        BackgroundTransparency = 1,
+        Position = UDim2.fromOffset(12, 100),
+        Size = UDim2.fromOffset(376, 278),
+        Visible = false,
+    }, p)
+
+    mk("TextLabel", {
+        Name = "EmoteHeader",
+        BackgroundTransparency = 1,
+        Position = UDim2.fromOffset(0, 0),
+        Size = UDim2.fromOffset(376, 16),
+        Font = Enum.Font.GothamBold,
+        TextSize = 10,
+        TextColor3 = COL_DIM,
+        Text = "FE EMOTES  ·  PLAYED ON YOUR CHARACTER  ·  OTHERS SEE THEM",
+        TextXAlignment = Enum.TextXAlignment.Left,
+    }, pageEmote)
+
+    local cellW, cellH, gapX, gapY, startY, cols = 120, 32, 8, 6, 22, 3
+    local rows = 0
+    for i = 1, #EMOTES do
+        local e = EMOTES[i]
+        local col = (i - 1) % cols
+        local row = math.floor((i - 1) / cols)
+        if row + 1 > rows then rows = row + 1 end
+        local b = makeButton(pageEmote, "Emote_" .. e.name, e.name,
+            col * (cellW + gapX), startY + row * (cellH + gapY), cellW, cellH, COL_TEXT, 11)
+        b.Activated:Connect(function() playEmote(e) end)
+        emoteButtons[#emoteButtons + 1] = { btn = b, entry = e }
+    end
+
+    local gridBottom = startY + rows * (cellH + gapY) - gapY
+    local stopY = gridBottom + 10
+    stopEmoteBtn = makeButton(pageEmote, "StopEmote", "STOP EMOTE", 0, stopY, 240, 32, COL_TEXT, 12)
+    loopBtn = makeButton(pageEmote, "Loop", "LOOP  OFF", 248, stopY, 128, 32, COL_DIM, 11)
+    stopEmoteBtn.Activated:Connect(function()
+        stopEmote()
+        flash("EMOTE STOPPED", COL_DIM, 0.8)
+    end)
+    loopBtn.Activated:Connect(toggleLoop)
+
+    emoteNowLbl = mk("TextLabel", {
+        Name = "EmoteNow",
+        BackgroundTransparency = 1,
+        Position = UDim2.fromOffset(4, stopY + 42),
+        Size = UDim2.fromOffset(368, 14),
+        Font = Enum.Font.Gotham,
+        TextSize = 10,
+        TextColor3 = COL_DIM,
+        Text = "now: none",
+        TextXAlignment = Enum.TextXAlignment.Left,
+    }, pageEmote)
+
+    -- Drag by header
+    local dragging, dragStart, startPos = false, nil, nil
+    header.InputBegan:Connect(function(input)
         if input.UserInputType == Enum.UserInputType.MouseButton1
         or input.UserInputType == Enum.UserInputType.Touch then
             dragging = true
-            moved = false
             dragStart = input.Position
             startPos = p.Position
         end
-    end
-
-    local function dragEnd(input)
+    end)
+    header.InputEnded:Connect(function(input)
         if input.UserInputType == Enum.UserInputType.MouseButton1
         or input.UserInputType == Enum.UserInputType.Touch then
             dragging = false
         end
-    end
-
-    local function bindDrag(btn)
-        btn.InputBegan:Connect(dragBegin)
-        btn.InputEnded:Connect(dragEnd)
-    end
-
-    bindDrag(tb)
-    bindDrag(mb)
-    bindDrag(pb)
-
+    end)
     track(UIS.InputChanged:Connect(function(input)
         if not live or not dragging then return end
         if input.UserInputType ~= Enum.UserInputType.MouseMovement
         and input.UserInputType ~= Enum.UserInputType.Touch then return end
-        local delta = input.Position - dragStart
-        if math.abs(delta.X) + math.abs(delta.Y) > 4 then moved = true end
+        local d = input.Position - dragStart
         p.Position = UDim2.new(
-            startPos.X.Scale, startPos.X.Offset + delta.X,
-            startPos.Y.Scale, startPos.Y.Offset + delta.Y
+            startPos.X.Scale, startPos.X.Offset + d.X,
+            startPos.Y.Scale, startPos.Y.Offset + d.Y
         )
     end))
 
-    tb.Activated:Connect(function()
-        if not moved then setEnabled(not enabled) end
-        moved = false
-    end)
-
-    mb.Activated:Connect(function()
-        if not moved then cycleMode() end
-        moved = false
-    end)
-
-    pb.Activated:Connect(function()
-        if not moved then cycleProfile() end
-        moved = false
-    end)
-
-    gb.Activated:Connect(function()
-        if not moved then cycleGate() end
-        moved = false
-    end)
-
-    sb.Activated:Connect(function()
-        if not moved then selfFlingNow() end
-        moved = false
-    end)
-
-    rb.FocusLost:Connect(function()
-        local n = tonumber((rb.Text or ""):match("%-?%d+%.?%d*") or "")
-        if n then setRadius(n) end
-        rb.Text = ""
-    end)
-
-    wb.FocusLost:Connect(function()
-        local n = tonumber((wb.Text or ""):match("%-?%d+%.?%d*") or "")
-        if n then setPower(n) end
-        wb.Text = ""
-    end)
+    refreshTabs()
+    refreshFlingUI()
+    refreshEmoteUI()
+    refreshStatus()
 end)
 
 task.spawn(function()
     while live do
-        task.wait(0.2)
-        if live and screen and screen.Enabled then paint() end
+        task.wait(0.15)
+        if live and screen and screen.Enabled then
+            refreshStatus()
+            refreshEmoteUI()
+        end
     end
 end)
 
 track(UIS.InputBegan:Connect(function(input, processed)
     if not live or processed then return end
     if input.UserInputType ~= Enum.UserInputType.Keyboard then return end
-    if radiusBox and radiusBox:IsFocused() then return end
-    if powerBox and powerBox:IsFocused() then return end
     local key = input.KeyCode
     if key == Enum.KeyCode.F3 then
         setEnabled(not enabled)
     elseif key == Enum.KeyCode.F4 and screen then
         screen.Enabled = not screen.Enabled
-        if screen.Enabled then paint() end
+        if screen.Enabled then
+            refreshStatus()
+            refreshEmoteUI()
+        end
     elseif key == Enum.KeyCode.F5 then
         selfFlingNow()
     elseif key == Enum.KeyCode.F6 then
@@ -1064,4 +1425,4 @@ track(UIS.InputBegan:Connect(function(input, processed)
     end
 end))
 
-print("[flinger] v5 | passive | players/self | item gate ON | F3 arm | F4 panel | F5 self | F6 gate")
+print("[flinger] v6 | GUI tabs | FE emotes | players/self | item gate ON | F3 arm | F4 panel | F5 self | F6 gate")
