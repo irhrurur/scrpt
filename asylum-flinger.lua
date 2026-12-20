@@ -1,10 +1,12 @@
--- Asylum Life flinger v4
+-- Asylum Life flinger v5
 -- Passive at load. No hooks, no chat commands, no game-state writes while off.
--- F3 toggles, F4 hides/shows the panel. STEALTH is default; TURBO is opt-in.
+-- F3 toggles, F4 hides/shows the panel, F5 flings you, F6 toggles the item gate.
 -- Asylum Life only: NPCs are anchored with infinite mass, so the real targets are
 -- players. Fling uses a PhysicsRepRootRef weld pulse on our own root, holds the
 -- pulse until the target actually carries launch velocity, then restores our
 -- root and retries with escalating power if the target did not move.
+-- LEGIT GATE: while the gate is on, a held melee item (Glass Knife, knife, shiv,
+-- blade, cleaver, etc.) is required for player flings and self flings.
 
 local Players = game:GetService("Players")
 local UIS = game:GetService("UserInputService")
@@ -56,17 +58,19 @@ local function stop()
 end
 sharedEnv.__asylumFlingerStop = stop
 sharedEnv.__asylumFlingerDebug = {
-    version = 4,
+    version = 5,
     placeOk = placeOk,
     lastSeen = 0,
     lastCount = 0,
     weldOk = false,
     lastVel = 0,
     lastAttempt = 0,
+    selfFlings = 0,
+    gateOn = true,
     enabled = false,
 }
 
-local MODES = { "players", "all", "npc" }
+local MODES = { "players", "self", "all", "npc" }
 local PROFILES = {
     stealth = {
         label = "STEALTH",
@@ -81,10 +85,10 @@ local PROFILES = {
         powerScale = 1.0,
         powerJitter = 0.08,
         angleJitter = 0.18,
-        lift = 0.95,
+        lift = 1.0,
         spin = 8,
-        offset = 0.4,
-        retries = 4,
+        offset = 0.5,
+        retries = 5,
         verifyVel = 110,
         verifyDelta = 70,
     },
@@ -101,19 +105,27 @@ local PROFILES = {
         powerScale = 1.15,
         powerJitter = 0.06,
         angleJitter = 0.12,
-        lift = 1.0,
+        lift = 1.1,
         spin = 18,
-        offset = 0.4,
-        retries = 5,
+        offset = 0.5,
+        retries = 6,
         verifyVel = 110,
         verifyDelta = 70,
     },
 }
 
+-- Held melee items that satisfy the legit gate. Name match is case-insensitive.
+local GATE_PATTERNS = {
+    "glass knife", "knife", "shiv", "blade", "cleaver", "dagger",
+    "scalpel", "machete", "katana", "sword", "axe", "hatchet",
+    "crowbar", "sledge", "hammer", "wrench", "chainsaw", "glass shard",
+}
+local gateOn = true
+
 local modeIndex = 1
 local profileName = "stealth"
 local radius = 20
-local power = 550
+local power = 600
 local nextPulse = 0
 local lastCount = 0
 local lastSeen = 0
@@ -124,7 +136,27 @@ local lastHit = {}
 local tracking = false
 
 local panel
-local toggleBtn, modeBtn, profileBtn, statusLbl, radiusBox, powerBox
+local toggleBtn, modeBtn, profileBtn, gateBtn, selfBtn, statusLbl, radiusBox, powerBox
+
+local function findGateTool()
+    local char = LP.Character
+    if not char then return nil end
+    for _, c in ipairs(char:GetChildren()) do
+        if c:IsA("Tool") then
+            local n = string.lower(c.Name)
+            for i = 1, #GATE_PATTERNS do
+                if string.find(n, GATE_PATTERNS[i], 1, true) then return c end
+            end
+        end
+    end
+    return nil
+end
+
+local function gateCheck()
+    if not gateOn then return true, nil end
+    local t = findGateTool()
+    return t ~= nil, t
+end
 
 local function addModel(model)
     if model and model:IsA("Model") then tracked[model] = true end
@@ -225,7 +257,7 @@ local function doPulse(entry, prof, attempt)
     local baseVel = 0
     pcall(function() baseVel = tRoot.AssemblyLinearVelocity.Magnitude end)
 
-    local boost = 1 + 0.35 * (attempt - 1)
+    local boost = 1 + 0.4 * (attempt - 1)
     local p = power * prof.powerScale * boost * (1 + (math.random() - 0.5) * 2 * prof.powerJitter)
     local vel = Vector3.new(entry.vx * p, p * prof.lift, entry.vz * p)
     local spin = prof.spin * boost
@@ -267,12 +299,20 @@ local function doPulse(entry, prof, attempt)
         end
         local pos = tRoot.Position
         pcall(function()
-            myRoot.CFrame = CFrame.new(pos + Vector3.new(0, prof.offset, 0))
+            myRoot.CFrame = CFrame.new(pos + Vector3.new(0, prof.offset, 0)) * CFrame.Angles(-math.pi / 2, 0, 0)
             myRoot.AssemblyLinearVelocity = vel
             myRoot.AssemblyAngularVelocity = ang
             myRoot.Velocity = vel
             myRoot.RotVelocity = ang
         end)
+        if useWeld and attempt >= 2 then
+            -- Later attempts also drive the target's own assembly. Harmless if the
+            -- server ignores it; it helps when the target client owns the parts.
+            pcall(function()
+                tRoot.AssemblyLinearVelocity = vel * 1.1
+                tRoot.AssemblyAngularVelocity = ang
+            end)
+        end
         if useWeld then
             pcall(sethiddenproperty, myRoot, "PhysicsRepRootRef", InstanceHandle.new(tRoot))
         end
@@ -300,6 +340,67 @@ local function doPulse(entry, prof, attempt)
     local success = ran and tRoot.Parent ~= nil and postVel >= need
     if postVel > peak then peak = postVel end
     return ran, useWeld, peak, success
+end
+
+-- Launch our own root along the camera look direction. No weld and no target:
+-- this is the self-fling. Used by MODE SELF and by F5.
+local function doSelfFling(prof, attempt, force)
+    local char = LP.Character
+    if not char then return false, 0, false end
+    local root = char:FindFirstChild("HumanoidRootPart")
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    if not root or not hum or hum.Health <= 0 or root.Anchored then
+        return false, 0, false
+    end
+    local function active()
+        return live and (enabled or force)
+    end
+
+    local look = Vector3.new(0, 0, -1)
+    local cam = workspace.CurrentCamera
+    if cam then
+        local lv = cam.CFrame.LookVector
+        look = Vector3.new(lv.X, 0, lv.Z)
+        if look.Magnitude < 0.05 then
+            look = Vector3.new(0, 0, -1)
+        else
+            look = look.Unit
+        end
+    end
+
+    local boost = 1 + 0.45 * (attempt - 1)
+    local p = power * prof.powerScale * boost * (1 + (math.random() - 0.5) * 2 * prof.powerJitter)
+    local vel = Vector3.new(look.X * p, p * 1.15, look.Z * p)
+    local spin = prof.spin * 2.2 * boost
+    local ang = Vector3.new(
+        (math.random() - 0.5) * spin,
+        (math.random() - 0.5) * spin,
+        (math.random() - 0.5) * spin
+    )
+    local dur = math.max(0.12, prof.duration * (0.9 + 0.15 * (attempt - 1)))
+    local t0 = os.clock()
+    local peak = 0
+    while active() and os.clock() - t0 < dur do
+        if not root.Parent or not hum.Parent or hum.Health <= 0 or root.Anchored then break end
+        pcall(function()
+            root.AssemblyLinearVelocity = vel
+            root.AssemblyAngularVelocity = ang
+            root.Velocity = vel
+            root.RotVelocity = ang
+        end)
+        pcall(function()
+            local v = root.AssemblyLinearVelocity.Magnitude
+            if v > peak then peak = v end
+        end)
+        RunService.Heartbeat:Wait()
+    end
+    local post = 0
+    if active() and root.Parent then
+        RunService.Heartbeat:Wait()
+        pcall(function() post = root.AssemblyLinearVelocity.Magnitude end)
+    end
+    if post > peak then peak = post end
+    return true, peak, post >= 90
 end
 
 local function collectCandidates(origin, prof, now, radiusSq, includePlayers, includeNpcs)
@@ -379,16 +480,27 @@ local function paint()
             or Color3.fromRGB(255, 184, 90)
         if profileBtn.TextColor3 ~= col then profileBtn.TextColor3 = col end
     end
+    if gateBtn then
+        setText(gateBtn, gateOn and "ITEM GATE ON" or "ITEM GATE OFF")
+        local col = gateOn
+            and Color3.fromRGB(255, 210, 120)
+            or Color3.fromRGB(140, 148, 160)
+        if gateBtn.TextColor3 ~= col then gateBtn.TextColor3 = col end
+    end
     if statusLbl then
         local head
         if not placeOk then
             head = "asylum only"
         elseif enabled then
-            if lastSeen == 0 then
+            if lastCount == -3 then
+                head = "need item"
+            elseif lastSeen == 0 then
                 head = "no targets"
             else
                 head = "hit " .. tostring(lastCount) .. "/" .. tostring(lastSeen)
             end
+        elseif lastCount == -3 then
+            head = "need item"
         elseif lastCount < 0 then
             head = "downed"
         else
@@ -401,7 +513,14 @@ local function paint()
         dbg.enabled = enabled
         dbg.lastSeen = lastSeen
         dbg.lastCount = lastCount
+        dbg.gateOn = gateOn
     end
+end
+
+local function cycleGate()
+    gateOn = not gateOn
+    if enabled then nextPulse = os.clock() + 0.1 end
+    paint()
 end
 
 local function scheduleArm(prof)
@@ -451,6 +570,62 @@ local function runBatch(list, prof)
     if live and enabled then
         nextPulse = os.clock() + prof.gapMin + math.random() * (prof.gapMax - prof.gapMin)
     end
+end
+
+local function runSelfBatch(prof)
+    local ok = false
+    local attempts = math.max(2, prof.retries)
+    for attempt = 1, attempts do
+        if not live or not enabled then break end
+        local ran, peak, success = doSelfFling(prof, attempt)
+        local dbg = sharedEnv.__asylumFlingerDebug
+        if type(dbg) == "table" and ran then
+            dbg.lastVel = peak or 0
+            dbg.lastAttempt = attempt
+            dbg.selfFlings = (dbg.selfFlings or 0) + 1
+        end
+        if success then
+            ok = true
+            break
+        end
+        if not ran then break end
+        RunService.Heartbeat:Wait()
+    end
+    lastSeen = 1
+    lastCount = ok and 1 or 0
+    paint()
+    busy = false
+    if live and enabled then
+        nextPulse = os.clock() + prof.gapMin + math.random() * (prof.gapMax - prof.gapMin)
+    end
+end
+
+local selfCooldownUntil = 0
+
+local function selfFlingNow()
+    if not live or not placeOk then return end
+    if not gateCheck() then
+        lastCount = -3
+        paint()
+        return
+    end
+    if os.clock() < selfCooldownUntil then return end
+    if not getOrigin() then
+        lastCount = -1
+        paint()
+        return
+    end
+    selfCooldownUntil = os.clock() + 0.8
+    local prof = PROFILES[profileName]
+    task.spawn(function()
+        local ran, peak = doSelfFling(prof, 1, true)
+        local dbg = sharedEnv.__asylumFlingerDebug
+        if type(dbg) == "table" and ran then
+            dbg.lastVel = peak or 0
+            dbg.lastAttempt = 1
+            dbg.selfFlings = (dbg.selfFlings or 0) + 1
+        end
+    end)
 end
 
 local function setEnabled(v)
@@ -525,6 +700,13 @@ track(RunService.Heartbeat:Connect(function()
     if not live or not enabled or busy then return end
     local now = os.clock()
     if now < nextPulse then return end
+    if not gateCheck() then
+        lastSeen = 0
+        lastCount = -3
+        paint()
+        nextPulse = now + 0.3
+        return
+    end
     local origin = getOrigin()
     if not origin then
         lastCount = -1
@@ -534,6 +716,17 @@ track(RunService.Heartbeat:Connect(function()
     local prof = PROFILES[profileName]
     if not prof then return end
     local mode = MODES[modeIndex]
+    if mode == "self" then
+        busy = true
+        task.spawn(function()
+            local ok = pcall(runSelfBatch, prof)
+            if not ok then
+                busy = false
+                nextPulse = os.clock() + prof.gapMin
+            end
+        end)
+        return
+    end
     local includePlayers = mode == "players" or mode == "all"
     local includeNpcs = mode == "npc" or mode == "all"
     local list = collectCandidates(origin, prof, now, radius * radius, includePlayers, includeNpcs)
@@ -623,7 +816,7 @@ pcall(function()
     p.Name = "FlingPanel"
     p.AnchorPoint = Vector2.new(0, 0.5)
     p.Position = UDim2.new(0, 14, 0.5, 140)
-    p.Size = UDim2.fromOffset(164, 144)
+    p.Size = UDim2.fromOffset(164, 204)
     p.BackgroundColor3 = Color3.fromRGB(15, 17, 22)
     p.BackgroundTransparency = 0.06
     p.BorderSizePixel = 0
@@ -683,11 +876,28 @@ pcall(function()
     corner(pb, 6)
     profileBtn = pb
 
+    local gb = Instance.new("TextButton")
+    gb.Name = "Gate"
+    gb.Active = true
+    gb.Selectable = false
+    gb.AutoButtonColor = false
+    gb.Position = UDim2.fromOffset(6, 96)
+    gb.Size = UDim2.new(1, -12, 0, 22)
+    gb.BackgroundColor3 = Color3.fromRGB(26, 29, 36)
+    gb.BorderSizePixel = 0
+    gb.Font = Enum.Font.GothamBold
+    gb.TextSize = 11
+    gb.TextColor3 = Color3.fromRGB(255, 210, 120)
+    gb.Text = "ITEM GATE ON"
+    gb.Parent = p
+    corner(gb, 6)
+    gateBtn = gb
+
     local rb = Instance.new("TextBox")
     rb.Name = "Radius"
     rb.Active = true
     rb.ClearTextOnFocus = true
-    rb.Position = UDim2.fromOffset(6, 96)
+    rb.Position = UDim2.fromOffset(6, 122)
     rb.Size = UDim2.fromOffset(71, 22)
     rb.BackgroundColor3 = Color3.fromRGB(26, 29, 36)
     rb.BorderSizePixel = 0
@@ -705,7 +915,7 @@ pcall(function()
     wb.Name = "Power"
     wb.Active = true
     wb.ClearTextOnFocus = true
-    wb.Position = UDim2.fromOffset(85, 96)
+    wb.Position = UDim2.fromOffset(85, 122)
     wb.Size = UDim2.fromOffset(71, 22)
     wb.BackgroundColor3 = Color3.fromRGB(26, 29, 36)
     wb.BorderSizePixel = 0
@@ -718,6 +928,23 @@ pcall(function()
     wb.Parent = p
     corner(wb, 5)
     powerBox = wb
+
+    local sb = Instance.new("TextButton")
+    sb.Name = "SelfFling"
+    sb.Active = true
+    sb.Selectable = false
+    sb.AutoButtonColor = false
+    sb.Position = UDim2.fromOffset(6, 150)
+    sb.Size = UDim2.new(1, -12, 0, 26)
+    sb.BackgroundColor3 = Color3.fromRGB(26, 29, 36)
+    sb.BorderSizePixel = 0
+    sb.Font = Enum.Font.GothamBold
+    sb.TextSize = 11
+    sb.TextColor3 = Color3.fromRGB(255, 120, 190)
+    sb.Text = "SELF FLING  F5"
+    sb.Parent = p
+    corner(sb, 6)
+    selfBtn = sb
 
     local sl = Instance.new("TextLabel")
     sl.Name = "Status"
@@ -789,6 +1016,16 @@ pcall(function()
         moved = false
     end)
 
+    gb.Activated:Connect(function()
+        if not moved then cycleGate() end
+        moved = false
+    end)
+
+    sb.Activated:Connect(function()
+        if not moved then selfFlingNow() end
+        moved = false
+    end)
+
     rb.FocusLost:Connect(function()
         local n = tonumber((rb.Text or ""):match("%-?%d+%.?%d*") or "")
         if n then setRadius(n) end
@@ -820,7 +1057,11 @@ track(UIS.InputBegan:Connect(function(input, processed)
     elseif key == Enum.KeyCode.F4 and screen then
         screen.Enabled = not screen.Enabled
         if screen.Enabled then paint() end
+    elseif key == Enum.KeyCode.F5 then
+        selfFlingNow()
+    elseif key == Enum.KeyCode.F6 then
+        cycleGate()
     end
 end))
 
-print("[flinger] v4 | passive | players default | stealth | verified retry | F3 arm | F4 panel")
+print("[flinger] v5 | passive | players/self | item gate ON | F3 arm | F4 panel | F5 self | F6 gate")
