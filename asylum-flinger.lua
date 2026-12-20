@@ -1,9 +1,10 @@
--- Asylum Life flinger v3
+-- Asylum Life flinger v4
 -- Passive at load. No hooks, no chat commands, no game-state writes while off.
 -- F3 toggles, F4 hides/shows the panel. STEALTH is default; TURBO is opt-in.
 -- Asylum Life only: NPCs are anchored with infinite mass, so the real targets are
--- players. Fling uses a short PhysicsRepRootRef weld pulse on our own root plus
--- a collision strike, then restores our root to where it started.
+-- players. Fling uses a PhysicsRepRootRef weld pulse on our own root, holds the
+-- pulse until the target actually carries launch velocity, then restores our
+-- root and retries with escalating power if the target did not move.
 
 local Players = game:GetService("Players")
 local UIS = game:GetService("UserInputService")
@@ -55,11 +56,13 @@ local function stop()
 end
 sharedEnv.__asylumFlingerStop = stop
 sharedEnv.__asylumFlingerDebug = {
-    version = 3,
+    version = 4,
     placeOk = placeOk,
     lastSeen = 0,
     lastCount = 0,
     weldOk = false,
+    lastVel = 0,
+    lastAttempt = 0,
     enabled = false,
 }
 
@@ -67,19 +70,23 @@ local MODES = { "players", "all", "npc" }
 local PROFILES = {
     stealth = {
         label = "STEALTH",
-        gapMin = 0.28,
-        gapMax = 0.46,
-        firstMin = 0.20,
-        firstMax = 0.36,
+        gapMin = 0.24,
+        gapMax = 0.40,
+        firstMin = 0.16,
+        firstMax = 0.30,
         perPulse = 2,
-        cooldown = 1.25,
-        duration = 0.20,
+        cooldown = 1.10,
+        duration = 0.22,
+        maxDuration = 0.55,
         powerScale = 1.0,
-        powerJitter = 0.10,
-        angleJitter = 0.22,
-        lift = 0.85,
-        spin = 6,
+        powerJitter = 0.08,
+        angleJitter = 0.18,
+        lift = 0.95,
+        spin = 8,
         offset = 0.4,
+        retries = 4,
+        verifyVel = 110,
+        verifyDelta = 70,
     },
     turbo = {
         label = "TURBO",
@@ -89,20 +96,24 @@ local PROFILES = {
         firstMax = 0.08,
         perPulse = 14,
         cooldown = 0.22,
-        duration = 0.12,
-        powerScale = 1.0,
+        duration = 0.10,
+        maxDuration = 0.30,
+        powerScale = 1.15,
         powerJitter = 0.06,
         angleJitter = 0.12,
-        lift = 0.95,
+        lift = 1.0,
         spin = 18,
         offset = 0.4,
+        retries = 5,
+        verifyVel = 110,
+        verifyDelta = 70,
     },
 }
 
 local modeIndex = 1
 local profileName = "stealth"
 local radius = 20
-local power = 450
+local power = 550
 local nextPulse = 0
 local lastCount = 0
 local lastSeen = 0
@@ -169,12 +180,15 @@ end
 
 local function restoreRoot(myRoot, myHum, savedCF, savedCollide, useWeld)
     if not myRoot or not myRoot.Parent then return end
+    -- Detach before moving our root back so the target is not dragged with us.
     if useWeld and InstanceHandle and sethiddenproperty then
         pcall(sethiddenproperty, myRoot, "PhysicsRepRootRef", InstanceHandle.new(myRoot))
     end
     pcall(function()
         myRoot.AssemblyLinearVelocity = Vector3.zero
         myRoot.AssemblyAngularVelocity = Vector3.zero
+        myRoot.Velocity = Vector3.zero
+        myRoot.RotVelocity = Vector3.zero
         myRoot.CFrame = savedCF
         myRoot.CanCollide = savedCollide
     end)
@@ -188,24 +202,33 @@ local function restoreRoot(myRoot, myHum, savedCF, savedCollide, useWeld)
     end
 end
 
--- One short pulse against one target. Own root is welded (hidden
--- PhysicsRepRootRef) to the target root, placed on it, given a jittered launch
--- velocity, then restored. No instances are created inside the character.
-local function doPulse(entry, prof)
+-- One weld pulse against one target. Own root is attached to the target root
+-- (hidden PhysicsRepRootRef), placed on it, driven for a short window, then
+-- detached and restored. After release the target root's velocity is checked:
+-- if it did not pick up launch speed, the caller retries with more power.
+-- No instances are created inside the character.
+local function doPulse(entry, prof, attempt)
     local char = LP.Character
-    if not char then return false end
+    if not char then return false, false, 0, false end
     local myRoot = char:FindFirstChild("HumanoidRootPart")
     local myHum = char:FindFirstChildOfClass("Humanoid")
     local tRoot = entry.root
-    if not myRoot or not myHum or myHum.Health <= 0 or myRoot.Anchored then return false end
-    if not tRoot or not tRoot.Parent then return false end
+    if not myRoot or not myHum or myHum.Health <= 0 or myRoot.Anchored then
+        return false, false, 0, false
+    end
+    if not tRoot or not tRoot.Parent or tRoot.Anchored then
+        return false, false, 0, false
+    end
 
     local savedCF = myRoot.CFrame
     local savedCollide = myRoot.CanCollide
+    local baseVel = 0
+    pcall(function() baseVel = tRoot.AssemblyLinearVelocity.Magnitude end)
 
-    local p = power * prof.powerScale * (1 + (math.random() - 0.5) * 2 * prof.powerJitter)
+    local boost = 1 + 0.35 * (attempt - 1)
+    local p = power * prof.powerScale * boost * (1 + (math.random() - 0.5) * 2 * prof.powerJitter)
     local vel = Vector3.new(entry.vx * p, p * prof.lift, entry.vz * p)
-    local spin = prof.spin
+    local spin = prof.spin * boost
     local ang = Vector3.new(
         (math.random() - 0.5) * spin,
         (math.random() - 0.5) * spin,
@@ -229,12 +252,16 @@ local function doPulse(entry, prof)
 
     pcall(function() myRoot.CanCollide = true end)
 
+    local minDur = prof.duration * (0.7 + 0.15 * (attempt - 1))
+    local maxDur = prof.maxDuration * (1 + 0.25 * (attempt - 1))
+    local need = math.max(prof.verifyVel, baseVel + prof.verifyDelta)
     local t0 = os.clock()
+    local peak = 0
     local ran = true
-    while os.clock() - t0 < prof.duration do
+    while true do
         if not live or not enabled
         or not myRoot.Parent or not myHum.Parent or myHum.Health <= 0
-        or not tRoot.Parent then
+        or not tRoot.Parent or tRoot.Anchored then
             ran = false
             break
         end
@@ -243,14 +270,36 @@ local function doPulse(entry, prof)
             myRoot.CFrame = CFrame.new(pos + Vector3.new(0, prof.offset, 0))
             myRoot.AssemblyLinearVelocity = vel
             myRoot.AssemblyAngularVelocity = ang
+            myRoot.Velocity = vel
+            myRoot.RotVelocity = ang
         end)
         if useWeld then
             pcall(sethiddenproperty, myRoot, "PhysicsRepRootRef", InstanceHandle.new(tRoot))
         end
+        pcall(function()
+            local tv = tRoot.AssemblyLinearVelocity.Magnitude
+            if tv > peak then peak = tv end
+        end)
+        local elapsed = os.clock() - t0
+        if elapsed >= maxDur then break end
+        if elapsed >= minDur then
+            -- Keep the pulse going only while the target still needs drive.
+            local cur = 0
+            pcall(function() cur = tRoot.AssemblyLinearVelocity.Magnitude end)
+            if cur >= need then break end
+        end
         RunService.Heartbeat:Wait()
     end
     restore()
-    return ran, useWeld
+
+    local postVel = 0
+    if ran and live and enabled and tRoot.Parent then
+        RunService.Heartbeat:Wait()
+        pcall(function() postVel = tRoot.AssemblyLinearVelocity.Magnitude end)
+    end
+    local success = ran and tRoot.Parent ~= nil and postVel >= need
+    if postVel > peak then peak = postVel end
+    return ran, useWeld, peak, success
 end
 
 local function collectCandidates(origin, prof, now, radiusSq, includePlayers, includeNpcs)
@@ -262,7 +311,6 @@ local function collectCandidates(origin, prof, now, radiusSq, includePlayers, in
         if last and now - last < prof.cooldown then return end
         local hum = model:FindFirstChildOfClass("Humanoid")
         if not hum or hum.Health <= 0 then return end
-        if hum.Sit or hum.SeatPart then return end
         local root = model:FindFirstChild("HumanoidRootPart")
         if not root or root.Anchored then return end
         local delta = root.Position - origin
@@ -366,14 +414,30 @@ local function runBatch(list, prof)
     for i = 1, limit do
         if not live or not enabled then break end
         local entry = list[i]
-        if entry.root.Parent then
+        if entry.root.Parent and not entry.root.Anchored then
             lastHit[entry.model] = os.clock()
-            local okRun, weldOk = doPulse(entry, prof)
-            if okRun then
-                hits += 1
+            local flung = false
+            for attempt = 1, prof.retries do
+                if not live or not enabled then break end
+                local okRun, weldOk, peak, success = doPulse(entry, prof, attempt)
                 local dbg = sharedEnv.__asylumFlingerDebug
-                if type(dbg) == "table" then dbg.weldOk = weldOk and true or false end
+                if type(dbg) == "table" and okRun then
+                    dbg.weldOk = weldOk and true or false
+                    dbg.lastVel = peak or 0
+                    dbg.lastAttempt = attempt
+                end
+                if success then
+                    flung = true
+                    break
+                end
+                if not okRun then break end
+                -- Small breather between escalation attempts.
+                local w = os.clock()
+                while live and enabled and os.clock() - w < 0.04 do
+                    RunService.Heartbeat:Wait()
+                end
             end
+            if flung then hits += 1 end
             lastCount = hits
             paint()
             local gap = prof.gapMin + math.random() * (prof.gapMax - prof.gapMin)
@@ -759,4 +823,4 @@ track(UIS.InputBegan:Connect(function(input, processed)
     end
 end))
 
-print("[flinger] v3 | passive | players default | stealth | F3 arm | F4 panel")
+print("[flinger] v4 | passive | players default | stealth | verified retry | F3 arm | F4 panel")
