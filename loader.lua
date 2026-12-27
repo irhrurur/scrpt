@@ -1,14 +1,14 @@
 -- Asylum Life — one-line loader (Overdrive hub + Flinger)
--- Executor: Madium PC / Delta mobile. Both files stay pinned to this repo.
--- loadstring(game:HttpGet("https://cdn.jsdelivr.net/gh/irhrurur/scrpt@main/loader.lua"))()
+-- Executor: Madium PC / Delta mobile. Both files load from the commit pinned
+-- in BASE below; bump BASE to the newest script commit when the hub changes.
+-- loadstring(game:HttpGet("https://cdn.jsdelivr.net/gh/irhrurur/scrpt@<loader-sha>/loader.lua"))()
 
-local BASE = "https://raw.githubusercontent.com/irhrurur/scrpt/main/"
+local BASE = "https://cdn.jsdelivr.net/gh/irhrurur/scrpt@1e537088f22cef785390520df6593029a50edbab/"
 local FILES = { "asylum-overdrive.lua", "asylum-flinger.lua" }
 
 for _, name in ipairs(FILES) do
-    local url = BASE .. name .. "?t=" .. tostring(os.time())
     local ok, src = pcall(function()
-        return game:HttpGet(url)
+        return game:HttpGet(BASE .. name)
     end)
     if ok and type(src) == "string" and #src > 200 then
         local fn, compile_err = loadstring(src, "=" .. name)
