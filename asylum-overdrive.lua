@@ -1,5 +1,5 @@
 --[[
-    ASYLUM // OVERDRIVE  v2.3.0
+    ASYLUM // OVERDRIVE  v2.3.1
     game : Asylum Life (place 132352755769957)
     exec : Madium PC / Delta mobile — touch UI, single file, loadstring-ready
     parts: 1 (this) state+UI  2 ESP+combat  3 movement+auto+boot
@@ -17,7 +17,7 @@ local HttpService      = game:GetService("HttpService")
 
 local LocalPlayer = Players.LocalPlayer
 local Camera      = workspace.CurrentCamera
-local VERSION     = "2.3.0"
+local VERSION     = "2.3.1"
 local PLACE_ID    = 132352755769957
 
 local function getGuiParent()
@@ -978,6 +978,20 @@ local function tameCooldowns(tool)
     end
 end
 
+-- Tools handed out by Asylum Life are not always "equipped" in the engine's
+-- eyes, so Tool:Activate() only warns and does nothing. Prefer firing the
+-- game's own Activated listeners with firesignal; fall back to Activate().
+local function triggerTool(tool)
+    local fired = false
+    if type(getconnections) == "function" and type(firesignal) == "function" then
+        local ok, conns = pcall(getconnections, tool.Activated)
+        if ok and type(conns) == "table" and #conns > 0 then
+            fired = pcall(firesignal, tool.Activated)
+        end
+    end
+    if not fired then pcall(function() tool:Activate() end) end
+end
+
 function Combat.Update(dt, now)
     Camera = workspace.CurrentCamera
     refreshRoster(now)
@@ -1004,7 +1018,7 @@ function Combat.Update(dt, now)
     end
     Combat.target = target
 
-    if (State.aim or State.hitbox) and installHooks then
+    if (State.aim or State.hitbox or State.aura) and installHooks then
         pcall(installHooks)
     end
 
@@ -1019,7 +1033,7 @@ function Combat.Update(dt, now)
                     Combat.lastTame = now
                     tameCooldowns(tool)
                 end
-                pcall(function() tool:Activate() end)
+                triggerTool(tool)
             end
         end
     end
@@ -1039,7 +1053,8 @@ local function isHitboxTarget(part)
 end
 
 installHooks = function()
-    if indexInstalled and (namecallInstalled or not State.aim) then return end
+    local needNamecall = State.aim or State.aura
+    if indexInstalled and (namecallInstalled or not needNamecall) then return end
     if type(hookmetamethod) ~= "function" or type(getnamecallmethod) ~= "function" then return end
     local wrap = (type(newcclosure) == "function") and newcclosure or function(f) return f end
     local gameMt = (type(getrawmetatable) == "function") and getrawmetatable(game) or nil
@@ -1056,13 +1071,13 @@ installHooks = function()
             local ret = hookmetamethod(game, "__index", wrap(function(self, key)
                 -- This hook runs for every property read in the game. Keep the idle
                 -- path to a couple of table reads so it costs almost nothing.
-                if State.hitbox or State.aim then
+                if State.hitbox or State.aim or State.aura then
                     if typeof(self) == "Instance" then
                         if State.hitbox and key == "Size" and self:IsA("BasePart") and isHitboxTarget(self) then
                             local s = math.max(State.hitboxSize, 1)
                             return Vector3.new(s, s, s)
                         end
-                        if State.aim and self:IsA("Mouse") then
+                        if (State.aim or State.aura) and self:IsA("Mouse") then
                             local t = Combat.target
                             if t and t.part and t.part.Parent then
                                 local eye = Camera.CFrame.Position
@@ -1088,7 +1103,7 @@ installHooks = function()
         end)
     end
 
-    if State.aim and not namecallInstalled then
+    if needNamecall and not namecallInstalled then
         namecallInstalled = true
         pcall(function()
             local oldNamecall = rawNamecall
@@ -1096,7 +1111,7 @@ installHooks = function()
                 -- Idle path: when silent aim is off or there is no target, forward
                 -- straight through without touching getnamecallmethod or allocating.
                 local t = Combat.target
-                if not (State.aim and t and t.part and t.part.Parent) then
+                if not ((State.aim or State.aura) and t and t.part and t.part.Parent) then
                     if type(oldNamecall) == "function" then return oldNamecall(self, ...) end
                     error("OVERDRIVE: missing __namecall fallback", 2)
                 end
@@ -1193,11 +1208,12 @@ local function updateSpeedJump(hum)
         lastSpeedSet, lastJumpSet = false, false
     end
     -- Never boost a downed / ragdolled character; let the game's crawl speed stand.
+    -- WalkSpeed is re-applied from Stepped (speedConn) because the game pins it
+    -- back to base every frame; savedSpeed here is only for restoring on toggle off.
     local downed = hum.Health <= 0 or hum.PlatformStand
     if State.speed then
         if not downed then
             if savedSpeed == nil then savedSpeed = hum.WalkSpeed end
-            if hum.WalkSpeed ~= State.speedValue then hum.WalkSpeed = State.speedValue end
             lastSpeedSet = true
         end
     elseif lastSpeedSet then
@@ -1468,10 +1484,34 @@ local function flyToAsync(target, speed)
 end
 
 -- ── connections ─────────────────────────────────────────────────────
-local jumpConn = UserInputService.JumpRequest:Connect(function()
+-- Infinite jump. Tool input cannot rely on Humanoid.Jump while airborne (the
+-- humanoid ignores it in Freefall), so an air press gives the root part an
+-- upward impulse instead. Debounced so JumpRequest + Space InputBegan firing
+-- for the same press only acts once.
+local lastInfJump = 0
+local function infJumpBoost()
     if State.unloaded or not State.infJump then return end
-    local hum = getHum()
-    if hum and hum.Health > 0 then hum.Jump = true end
+    local hum, root = getHum()
+    if not (hum and root) or hum.Health <= 0 or hum.PlatformStand then return end
+    local now = os.clock()
+    if now - lastInfJump < 0.09 then return end
+    lastInfJump = now
+    local okState, st = pcall(function() return hum:GetState() end)
+    if okState and (st == Enum.HumanoidStateType.Landed
+        or st == Enum.HumanoidStateType.Running
+        or st == Enum.HumanoidStateType.RunningNoPhysics) then
+        hum.Jump = true
+    else
+        local v = root.AssemblyLinearVelocity
+        local up = (hum.UseJumpPower and math.max(hum.JumpPower, 46)) or 46
+        root.AssemblyLinearVelocity = Vector3.new(v.X, up, v.Z)
+    end
+end
+
+local jumpConn = UserInputService.JumpRequest:Connect(infJumpBoost)
+local infJumpKeyConn = UserInputService.InputBegan:Connect(function(input, processed)
+    if State.unloaded then return end
+    if input.KeyCode == Enum.KeyCode.Space then infJumpBoost() end
 end)
 
 local idleConn = LocalPlayer.Idled:Connect(function()
@@ -1502,8 +1542,21 @@ local moveConn = RunService.Heartbeat:Connect(function(dt)
     end
 end)
 
+-- Asylum Life pins WalkSpeed back to its base value every RenderStepped, so a
+-- Heartbeat write is overwritten before the physics step. Stepped runs after
+-- that reset and right before physics, so the boosted value actually moves the
+-- character. Runs only while Walk Speed is toggled on.
+local speedConn = RunService.Stepped:Connect(function()
+    if State.unloaded or not State.speed then return end
+    local hum, root = getHum()
+    if not hum or not root then return end
+    if hum.Health <= 0 or hum.PlatformStand then return end
+    local target = State.speedValue
+    if hum.WalkSpeed ~= target then hum.WalkSpeed = target end
+end)
+
 local invisKeyConn = UserInputService.InputBegan:Connect(function(input, processed)
-    if State.unloaded or processed then return end
+    if State.unloaded then return end
     if input.KeyCode == Enum.KeyCode.F7 then
         State.invis = not State.invis
         if painters.invis then painters.invis(false) end
@@ -1543,13 +1596,16 @@ UI.Section("Combat", "Melee")
 UI.Toggle("Combat", "aura", "Kill Aura")
 UI.Slider("Combat", "auraRadius", "Aura Radius (studs)", 4, 40, 1)
 UI.Toggle("Combat", "instantSwing", "Instant Swing")
-UI.Note("Combat", "Kill Aura auto-swings the equipped tool through silent aim. Instant Swing raises the swing rate and zeros cooldown/delay values inside the tool.")
+UI.Note("Combat", "Kill Aura silently aims at the nearest target and fires the equipped tool's Activated event (falls back to Tool:Activate). Instant Swing raises the swing rate and zeros cooldown/delay values inside the tool.")
 UI.Section("Combat", "Hitbox")
 UI.Toggle("Combat", "hitbox", "Hitbox Expander")
 UI.Slider("Combat", "hitboxSize", "Hitbox Size (studs)", 4, 30, 1)
 UI.Note("Combat", "Spoofs Size on Head, HumanoidRootPart and torso parts of valid targets for ray checks. Client-side only.")
 
 -- ── Motion tab ──────────────────────────────────────────────────────
+UI.Section("Motion", "Stealth")
+UI.Toggle("Motion", "invis", "Invisibility")
+UI.Note("Motion", "Invisibility: hides every character part, accessory, decal, trail and name tag. Client-owned Transparency replicates, so other players stop seeing you. F7 toggles. Installs no hooks; re-applies on a jittered 0.14-0.26s pass only when the game resets a value.")
 UI.Section("Motion", "Ground")
 UI.Toggle("Motion", "speed", "Walk Speed")
 UI.Slider("Motion", "speedValue", "Speed Value", 16, 120, 1)
@@ -1561,9 +1617,6 @@ UI.Section("Motion", "Flight")
 UI.Toggle("Motion", "fly", "Fly")
 UI.Slider("Motion", "flySpeed", "Fly Speed", 20, 150, 1)
 UI.Note("Motion", "Fly: push the thumbstick to move; tilt the camera up or down to climb or dive. PC keys: Space up, LeftCtrl / LeftShift down.")
-UI.Section("Motion", "Stealth")
-UI.Toggle("Motion", "invis", "Invisibility")
-UI.Note("Motion", "Invisibility: hides every character part, accessory, decal, trail and name tag. Client-owned Transparency replicates, so other players stop seeing you. F7 toggles. Installs no hooks; re-applies on a jittered 0.14-0.26s pass only when the game resets a value.")
 
 -- ── Auto tab ────────────────────────────────────────────────────────
 UI.Section("Auto", "Farming")
@@ -1609,7 +1662,7 @@ end)
 
 -- ── Misc tab ────────────────────────────────────────────────────────
 UI.Section("Misc", "Core")
-UI.Note("Misc", "Passive boot: no metatable hooks, no Instance.new hooks, no service edits. Silent Aim installs mouse hooks, Hitbox installs the Size hook; Kill Aura and Invisibility install nothing.")
+UI.Note("Misc", "Passive boot: no metatable hooks, no Instance.new hooks, no service edits. Silent Aim / Kill Aura install the mouse + namecall hooks, Hitbox installs the Size hook; Invisibility installs nothing.")
 UI.Button("Misc", "Unload Hub", function()
     State.esp = false; State.aim = false; State.aura = false; State.hitbox = false
     State.speed = false; State.jump = false; State.infJump = false
@@ -1623,7 +1676,7 @@ UI.Button("Misc", "Unload Hub", function()
     if type(cleardrawcache) == "function" then pcall(cleardrawcache) end
     State.unloaded = true
     saveConfig()
-    for _, c in ipairs({ moveConn, jumpConn, idleConn, invisKeyConn }) do
+    for _, c in ipairs({ moveConn, jumpConn, idleConn, invisKeyConn, infJumpKeyConn, speedConn }) do
         if c then pcall(function() c:Disconnect() end) end
     end
     if gui then gui:Destroy() end
