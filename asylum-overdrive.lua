@@ -1,5 +1,5 @@
 --[[
-    ASYLUM // OVERDRIVE  v2.2.0
+    ASYLUM // OVERDRIVE  v2.3.0
     game : Asylum Life (place 132352755769957)
     exec : Madium PC / Delta mobile — touch UI, single file, loadstring-ready
     parts: 1 (this) state+UI  2 ESP+combat  3 movement+auto+boot
@@ -17,7 +17,7 @@ local HttpService      = game:GetService("HttpService")
 
 local LocalPlayer = Players.LocalPlayer
 local Camera      = workspace.CurrentCamera
-local VERSION     = "2.2.0"
+local VERSION     = "2.3.0"
 local PLACE_ID    = 132352755769957
 
 local function getGuiParent()
@@ -43,7 +43,7 @@ local DEFAULTS = {
     hitbox = false, hitboxSize = 12,
     -- movement
     speed = false, speedValue = 32, jump = false, jumpValue = 80,
-    infJump = false, fly = false, flySpeed = 55, noclip = false,
+    infJump = false, fly = false, flySpeed = 55, noclip = false, invis = false,
     -- auto
     autoEscape = false, serverHop = false, autoScav = false, antiAfk = false,
 }
@@ -85,6 +85,7 @@ State.jump = false
 State.infJump = false
 State.fly = false
 State.noclip = false
+State.invis = false
 State.autoScav = false
 State.autoEscape = false
 State.antiAfk = false
@@ -304,6 +305,7 @@ selectTab("Visuals")
 
 -- ── components ────────────────────────────────────────────────────────
 local UI = {}
+local painters = {}
 
 function UI.Section(pageName, text)
     local row = mk("Frame", { Size = UDim2.new(1, 0, 0, 20), BackgroundTransparency = 1 }, pages[pageName])
@@ -354,6 +356,7 @@ function UI.Toggle(pageName, key, text, callback)
         end
     end
     paint(true)
+    painters[key] = paint
 
     local hit = mk("TextButton", { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Text = "" }, row)
     hit.Activated:Connect(function()
@@ -1216,6 +1219,95 @@ local function updateSpeedJump(hum)
     end
 end
 
+-- invisibility: client-owned character parts replicate Transparency to the
+-- server and other clients, so we write Transparency (not only the local
+-- LocalTransparencyModifier). Originals are saved once per instance/property
+-- and restored on toggle off, respawn or unload. Runs only while toggled on,
+-- on a jittered 0.14-0.26s cadence, and writes only values that differ - no
+-- per-frame property traffic and no instances created.
+local invisSaved = setmetatable({}, { __mode = "k" })
+local invisChar = nil
+local invisNext = 0
+
+local function invisRestore()
+    for inst, rec in pairs(invisSaved) do
+        if inst.Parent then
+            for prop, val in pairs(rec) do
+                pcall(function() inst[prop] = val end)
+            end
+        end
+    end
+    invisSaved = setmetatable({}, { __mode = "k" })
+end
+
+local function invisSave(inst, prop, val)
+    local rec = invisSaved[inst]
+    if not rec then rec = {}; invisSaved[inst] = rec end
+    if rec[prop] == nil then rec[prop] = val end
+end
+
+local function invisApply(char, hum)
+    local list = char:GetDescendants()
+    for i = 1, #list do
+        local d = list[i]
+        if d:IsA("BasePart") then
+            if d.Transparency ~= 1 then
+                invisSave(d, "Transparency", d.Transparency)
+                d.Transparency = 1
+            end
+            if d.LocalTransparencyModifier ~= 1 then
+                d.LocalTransparencyModifier = 1
+            end
+        elseif d:IsA("Decal") or d:IsA("Texture") then
+            if d.Transparency ~= 1 then
+                invisSave(d, "Transparency", d.Transparency)
+                d.Transparency = 1
+            end
+        elseif d:IsA("ParticleEmitter") or d:IsA("Trail") or d:IsA("Beam")
+            or d:IsA("BillboardGui") or d:IsA("Highlight") then
+            if d.Enabled then
+                invisSave(d, "Enabled", d.Enabled)
+                d.Enabled = false
+            end
+        end
+    end
+    if hum then
+        if hum.DisplayDistanceType ~= Enum.HumanoidDisplayDistanceType.None then
+            invisSave(hum, "DisplayDistanceType", hum.DisplayDistanceType)
+            hum.DisplayDistanceType = Enum.HumanoidDisplayDistanceType.None
+        end
+        if hum.NameDisplayDistance ~= 0 then
+            invisSave(hum, "NameDisplayDistance", hum.NameDisplayDistance)
+            hum.NameDisplayDistance = 0
+        end
+        if hum.HealthDisplayDistance ~= 0 then
+            invisSave(hum, "HealthDisplayDistance", hum.HealthDisplayDistance)
+            hum.HealthDisplayDistance = 0
+        end
+    end
+end
+
+local function updateInvisibility(hum, char, now)
+    if not State.invis then
+        if invisChar then
+            invisRestore()
+            invisChar = nil
+            invisNext = 0
+        end
+        return
+    end
+    if not char then return end
+    if char ~= invisChar then
+        -- respawn: old parts are gone; restore any survivor, then rebind
+        invisRestore()
+        invisChar = char
+        invisNext = 0
+    end
+    if now < invisNext then return end
+    invisNext = now + 0.14 + math.random() * 0.12
+    invisApply(char, hum)
+end
+
 local function updateNoclip(char, dt)
     if not char then return end
     if State.noclip then
@@ -1402,10 +1494,22 @@ local moveConn = RunService.Heartbeat:Connect(function(dt)
     if hum and root then
         updateSpeedJump(hum)
         updateNoclip(char, dt)
+        updateInvisibility(hum, char, os.clock())
         updateFly(char, root, hum)
         updateAutoScav(dt, root)
     else
         stopFly()
+    end
+end)
+
+local invisKeyConn = UserInputService.InputBegan:Connect(function(input, processed)
+    if State.unloaded or processed then return end
+    if input.KeyCode == Enum.KeyCode.F7 then
+        State.invis = not State.invis
+        if painters.invis then painters.invis(false) end
+        saveConfig()
+        notify("Invisibility " .. (State.invis and "ON" or "OFF"), State.invis and "good" or "bad")
+        print("[Asylum Overdrive] invis:", State.invis)
     end
 end)
 
@@ -1457,6 +1561,9 @@ UI.Section("Motion", "Flight")
 UI.Toggle("Motion", "fly", "Fly")
 UI.Slider("Motion", "flySpeed", "Fly Speed", 20, 150, 1)
 UI.Note("Motion", "Fly: push the thumbstick to move; tilt the camera up or down to climb or dive. PC keys: Space up, LeftCtrl / LeftShift down.")
+UI.Section("Motion", "Stealth")
+UI.Toggle("Motion", "invis", "Invisibility")
+UI.Note("Motion", "Invisibility: hides every character part, accessory, decal, trail and name tag. Client-owned Transparency replicates, so other players stop seeing you. F7 toggles. Installs no hooks; re-applies on a jittered 0.14-0.26s pass only when the game resets a value.")
 
 -- ── Auto tab ────────────────────────────────────────────────────────
 UI.Section("Auto", "Farming")
@@ -1502,20 +1609,21 @@ end)
 
 -- ── Misc tab ────────────────────────────────────────────────────────
 UI.Section("Misc", "Core")
-UI.Note("Misc", "Passive boot: no metatable hooks, no Instance.new hooks, no service edits. Silent Aim installs mouse hooks, Hitbox installs the Size hook, Kill Aura installs nothing.")
+UI.Note("Misc", "Passive boot: no metatable hooks, no Instance.new hooks, no service edits. Silent Aim installs mouse hooks, Hitbox installs the Size hook; Kill Aura and Invisibility install nothing.")
 UI.Button("Misc", "Unload Hub", function()
     State.esp = false; State.aim = false; State.aura = false; State.hitbox = false
     State.speed = false; State.jump = false; State.infJump = false
-    State.fly = false; State.noclip = false; State.autoScav = false
+    State.fly = false; State.noclip = false; State.invis = false; State.autoScav = false
     State.autoEscape = false; State.antiAfk = false
     if State.fullbright then State.fullbright = false; pcall(applyFullbright, false) end
     stopFly()
+    pcall(invisRestore); invisChar = nil; invisNext = 0
     Combat.target = nil
     for k, r in pairs(ESP.rows) do destroyRow(r); ESP.rows[k] = nil end
     if type(cleardrawcache) == "function" then pcall(cleardrawcache) end
     State.unloaded = true
     saveConfig()
-    for _, c in ipairs({ moveConn, jumpConn, idleConn }) do
+    for _, c in ipairs({ moveConn, jumpConn, idleConn, invisKeyConn }) do
         if c then pcall(function() c:Disconnect() end) end
     end
     if gui then gui:Destroy() end
