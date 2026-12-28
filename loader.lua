@@ -3,7 +3,7 @@
 -- in BASE below; bump BASE to the newest script commit when the hub changes.
 -- loadstring(game:HttpGet("https://cdn.jsdelivr.net/gh/irhrurur/scrpt@<loader-sha>/loader.lua"))()
 
-local BASE = "https://cdn.jsdelivr.net/gh/irhrurur/scrpt@2cef92c87623dd9fd03ba2980d1484f8da45daa2/"
+local BASE = "https://cdn.jsdelivr.net/gh/irhrurur/scrpt@b25a130b91de4fcb8a61bd4fdeb93938c014c33f/"
 local FILES = { "asylum-overdrive.lua", "asylum-flinger.lua" }
 
 for _, name in ipairs(FILES) do
