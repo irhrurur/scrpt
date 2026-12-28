@@ -1235,15 +1235,35 @@ local function updateSpeedJump(hum)
     end
 end
 
--- invisibility: client-owned character parts replicate Transparency to the
--- server and other clients, so we write Transparency (not only the local
--- LocalTransparencyModifier). Originals are saved once per instance/property
--- and restored on toggle off, respawn or unload. Runs only while toggled on,
--- on a jittered 0.14-0.26s cadence, and writes only values that differ - no
--- per-frame property traffic and no instances created.
+-- invisibility: fully client-side stealth (no remotes, nothing reaches the
+-- server, so SanityChecks has nothing to see). Writes Transparency on every
+-- character part / accessory / equipped tool and decal, disables particles,
+-- trails, beams, lights and overhead guis, zeroes Humanoid name/health display,
+-- and sets the game's own "Invisible" attribute on HumanoidRootPart (mutes
+-- RbxCharacterSounds) plus TagHidden / TypingIndicatorDisabled on LocalPlayer
+-- (hides the game's OverheadHandler nametag). Originals are saved once per
+-- instance/property and restored on toggle off, respawn or unload. Runs only
+-- while toggled on, on a jittered 0.14-0.26s cadence, and writes only values
+-- that differ - no per-frame property traffic and no instances created.
+-- NOTE: Roblox does not replicate property changes from a client to other
+-- clients; this hides you on your own screen only. Other players keep seeing
+-- your character unless the server itself hides it.
 local invisSaved = setmetatable({}, { __mode = "k" })
 local invisChar = nil
 local invisNext = 0
+
+local function invisAttrs(char, on)
+    if char then
+        local root = char:FindFirstChild("HumanoidRootPart")
+        if root then
+            pcall(function() root:SetAttribute("Invisible", on or nil) end)
+        end
+    end
+    pcall(function()
+        LocalPlayer:SetAttribute("TagHidden", on and true or false)
+        LocalPlayer:SetAttribute("TypingIndicatorDisabled", on and true or false)
+    end)
+end
 
 local function invisRestore()
     for inst, rec in pairs(invisSaved) do
@@ -1254,6 +1274,7 @@ local function invisRestore()
         end
     end
     invisSaved = setmetatable({}, { __mode = "k" })
+    invisAttrs(invisChar, false)
 end
 
 local function invisSave(inst, prop, val)
@@ -1263,6 +1284,7 @@ local function invisSave(inst, prop, val)
 end
 
 local function invisApply(char, hum)
+    invisAttrs(char, true)
     local list = char:GetDescendants()
     for i = 1, #list do
         local d = list[i]
@@ -1280,10 +1302,18 @@ local function invisApply(char, hum)
                 d.Transparency = 1
             end
         elseif d:IsA("ParticleEmitter") or d:IsA("Trail") or d:IsA("Beam")
-            or d:IsA("BillboardGui") or d:IsA("Highlight") then
+            or d:IsA("BillboardGui") or d:IsA("Highlight") or d:IsA("SurfaceGui")
+            or d:IsA("Fire") or d:IsA("Smoke") or d:IsA("Sparkles")
+            or d:IsA("SelectionBox") or d:IsA("BoxHandleAdornment")
+            or d:IsA("PointLight") or d:IsA("SpotLight") or d:IsA("SurfaceLight") then
             if d.Enabled then
                 invisSave(d, "Enabled", d.Enabled)
                 d.Enabled = false
+            end
+        elseif d:IsA("ForceField") then
+            if d.Visible then
+                invisSave(d, "Visible", d.Visible)
+                d.Visible = false
             end
         end
     end
@@ -1605,7 +1635,7 @@ UI.Note("Combat", "Spoofs Size on Head, HumanoidRootPart and torso parts of vali
 -- ── Motion tab ──────────────────────────────────────────────────────
 UI.Section("Motion", "Stealth")
 UI.Toggle("Motion", "invis", "Invisibility")
-UI.Note("Motion", "Invisibility: hides every character part, accessory, decal, trail and name tag. Client-owned Transparency replicates, so other players stop seeing you. F7 toggles. Installs no hooks; re-applies on a jittered 0.14-0.26s pass only when the game resets a value.")
+UI.Note("Motion", "Invisibility: hides every character part, accessory, equipped tool, decal, particle, light and overhead on your screen, and sets the game's own Invisible / TagHidden attributes so your character sounds and nametag go quiet. 100% local (no remotes, nothing for SanityChecks to see) - other players still see you unless the server hides you. F7 toggles. No hooks; re-applies on a jittered 0.14-0.26s pass only while on.")
 UI.Section("Motion", "Ground")
 UI.Toggle("Motion", "speed", "Walk Speed")
 UI.Slider("Motion", "speedValue", "Speed Value", 16, 120, 1)
